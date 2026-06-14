@@ -15,6 +15,7 @@
 #include "x64trace.h"
 #include "threads.h"
 #include "alternate.h"
+#include "signals.h"
 #ifdef DYNAREC
 #include "dynablock.h"
 #include "dynablock_private.h"
@@ -258,7 +259,10 @@ void EmuRun(x64emu_t* emu, int use_dynarec, int no_alt)
 #ifdef DYNAREC
         if(!BOX64ENV(dynarec) || !use_dynarec)
 #endif
+        {
+            wine_continue_trace_first_exec(emu, "interp-main", NULL);
             Run(emu, 0);
+        }
 #ifdef DYNAREC
         else {
             int newis32bits = (emu->segs[_CS]==0x23);
@@ -296,6 +300,7 @@ void EmuRun(x64emu_t* emu, int use_dynarec, int no_alt)
                 skip = 0;
                 if (BOX64ENV(dynarec_test))
                     emu->test.clean = 0;
+                wine_continue_trace_first_exec(emu, "interp", block);
                 Run(emu, 1);
             } else {
                 dynarec_log(LOG_DEBUG, "%04d|Running DynaRec Block @%p (%p) of %d x64 insts (hash=0x%x) emu=%p\n", GetTID(), (void*)R_RIP, block->block, block->isize, block->hash, emu);
@@ -315,7 +320,10 @@ void EmuRun(x64emu_t* emu, int use_dynarec, int no_alt)
                     printf_log(LOG_NONE, "Warning, cannot find Secondary Entry Point %p in dynablock %p\n", (void*)R_RIP, block);
                     skip = 1;
                 } else
+                {
+                    wine_continue_trace_first_exec(emu, "dynarec", block);
                     native_prolog(emu, jblock);
+                }
             }
             if(emu->fork) {
                 int forktype = emu->fork;

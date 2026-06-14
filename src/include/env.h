@@ -48,7 +48,9 @@ extern char* ftrace_name;
     BOOLEAN(BOX64_WOW_TMPMAP_TRACE, wow_tmpmap_trace, 0, 0)                   \
     BOOLEAN(BOX64_WINE_EXCEPTION_TRACE, wine_exception_trace, 0, 0)            \
     BOOLEAN(BOX64_WINE_NTDLL_PROBE_TRACE, wine_ntdll_probe_trace, 0, 0)        \
+    BOOLEAN(BOX64_WINE_COPY_THUNK_TRACE, wine_copy_thunk_trace, 0, 0)          \
     BOOLEAN(BOX64_WINE_PAGEEND_PROBE_PROOF, wine_pageend_probe_proof, 0, 0)    \
+    BOOLEAN(BOX64_WINE_CONTINUE_TRACE, wine_continue_trace, 0, 0)              \
     INTEGER(BOX64_CPUTYPE, cputype, 0, 0, 1, 1)                               \
     BOOLEAN(BOX64_CRASHHANDLER, dummy_crashhandler, 1, 0)                     \
     BOOLEAN(BOX64_DLSYM_ERROR, dlsym_error, 0, 0)                             \

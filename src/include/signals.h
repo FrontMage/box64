@@ -79,4 +79,7 @@ void cancel_deferred_signal_processing(x64emu_t* emu);
 void init_signal_helper(box64context_t* context);
 void fini_signal_helper(void);
 
+void wine_continue_trace_first_exec(x64emu_t* emu, const char* mode, void* db);
+void wine_continue_trace_syscall(x64emu_t* emu, uint32_t nr, uintptr_t ret_addr);
+
 #endif //__SIGNALS_H__

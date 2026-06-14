@@ -206,7 +206,8 @@ static int ntdll_probe_checkexec_lookup(uintptr_t addr, uintptr_t* start, uintpt
 
 static void ntdll_probe_trace_checkexec(const char* stage, uintptr_t addr, uint32_t raw, uint32_t effective, int refreshed)
 {
-    if(!BOX64ENV(wine_ntdll_probe_trace) || !addr)
+    int copy_trace = BOX64ENV(wine_copy_thunk_trace);
+    if(!(BOX64ENV(wine_ntdll_probe_trace) || copy_trace) || !addr)
         return;
 
     uintptr_t start = 0, end = 0, alias_addr = 0;
@@ -218,7 +219,10 @@ static void ntdll_probe_trace_checkexec(const char* stage, uintptr_t addr, uint3
     int found = ntdll_probe_checkexec_lookup(addr, &start, &end, perms, sizeof(perms), &offset, &inode,
                                              path, sizeof(path), &alias_addr, alias_perms, sizeof(alias_perms),
                                              alias_path, sizeof(alias_path));
-    if(!ntdll_probe_checkexec_hot_addr(addr) && (!found || !(strstr(path, "tmpmap") || strstr(path, "ntdll.dll") || strstr(path, "crypt32.dll") || strstr(path, "WowClassic.exe") || strstr(path, "wowclassic"))))
+    int is_tmpmap = found && strstr(path, "tmpmap");
+    if(!ntdll_probe_checkexec_hot_addr(addr) && (!found || !(is_tmpmap || strstr(path, "ntdll.dll") || strstr(path, "crypt32.dll") || strstr(path, "WowClassic.exe") || strstr(path, "wowclassic"))))
+        return;
+    if(!BOX64ENV(wine_ntdll_probe_trace) && (!copy_trace || !is_tmpmap))
         return;
 
     printf_log(LOG_INFO, "%04d|NTDLL_PROBE_CHECKEXEC stage=%s addr=%p raw=0x%x effective=0x%x neverclean=%d refreshed=%d map=%p-%p perms=%s off=0x%llx inode=%llu path=%s alias=%p alias_perms=%s alias_path=%s\n",
@@ -241,6 +245,18 @@ static void ntdll_probe_trace_checkexec(const char* stage, uintptr_t addr, uint3
         GetTID(), stage, (void*)addr, (void*)read_addr, tag,
         bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
         bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]);
+    if(copy_trace && is_tmpmap) {
+        unsigned long long file_off = found ? offset + (addr - start) : 0;
+        printf_log(LOG_INFO, "%04d|TMPMAP_COPY_TRACE stage=checkexec/%s addr=%p file_off=0x%llx raw=0x%x effective=0x%x neverclean=%d tag=%s map=%p-%p perms=%s inode=%llu path=%s alias=%p alias_perms=%s alias_path=%s bytes=%02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
+            GetTID(), stage, (void*)addr, file_off, raw, effective, !!(raw & PROT_NEVERCLEAN), tag,
+            found?(void*)start:NULL, found?(void*)end:NULL, found?perms:"-", found?inode:0, found?path:"-",
+            (void*)alias_addr, alias_perms[0]?alias_perms:"-", alias_path[0]?alias_path:"-",
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]);
+        if(strcmp(tag, "other") && strcmp(tag, "unreadable"))
+            printf_log(LOG_INFO, "%04d|TMPMAP_THUNK_PATTERN stage=checkexec/%s addr=%p file_off=0x%llx tag=%s path=%s alias=%p alias_path=%s\n",
+                GetTID(), stage, (void*)addr, file_off, tag, path, (void*)alias_addr, alias_path);
+    }
     if(found && strstr(path, "tmpmap") && strcmp(tag, "other") && strcmp(tag, "unreadable"))
         printf_log(LOG_INFO, "%04d|NTDLL_PRIVATE_THUNK_PROBE stage=checkexec addr=%p tag=%s path=%s alias=%p alias_path=%s\n",
             GetTID(), (void*)addr, tag, path, (void*)alias_addr, alias_path);

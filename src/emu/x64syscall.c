@@ -492,6 +492,7 @@ static int clone_fn_syscall(void* arg)
 
 void EXPORT x64Syscall(x64emu_t *emu)
 {
+    wine_continue_trace_syscall(emu, R_EAX & 0xffff, R_RIP - 2);
     // check if it's a wine process, then filter the syscall (simulate SECCMP)
     // Wine uses SUD (syscall user dispatch) since 11.5, bypass this hack if SUD is effective
     if(box64_wine && !box64_is32bits && (!emu || !emu->sud_enabled)) {
