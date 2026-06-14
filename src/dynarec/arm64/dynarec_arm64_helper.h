@@ -927,6 +927,12 @@
     STORE_REG(RDI);         \
     STORE_REG(R8);          \
     STORE_REG(R9);          \
+    STORE_REG(R10);         \
+    STORE_REG(R11);         \
+    STORE_REG(R12);         \
+    STORE_REG(R13);         \
+    STORE_REG(R14);         \
+    STORE_REG(R15);         \
     STRx_U12(xFlags, xEmu, offsetof(x64emu_t, eflags)); \
     if(A) {STRx_U12(A, xEmu, offsetof(x64emu_t, ip));}
 
@@ -944,6 +950,9 @@
     if(A) {LDPx_S7_offset(xFlags, A, xEmu, offsetof(x64emu_t, eflags));}    \
     else {LDRx_U12(xFlags, xEmu, offsetof(x64emu_t, eflags));};             \
     if(A==xRIP) dyn->last_ip = 0
+
+#define LOAD_XEMU_CALLRET(A)   \
+    LOAD_XEMU_REGS(A)
 
 #define LOAD_XEMU_REM()     \
     LDP_REGS(R10, R11);     \

@@ -2681,13 +2681,64 @@ void updateProtection(uintptr_t addr, size_t size, uint32_t prot)
     UNLOCK_PROT();
 }
 
+EXPORT void box64_wine_vprot_update(void* addr, size_t size, uint32_t win_prot, uint32_t unix_prot, uint32_t reason)
+{
+    if(!addr || !size)
+        return;
+
+    uint32_t real_prot = unix_prot & (PROT_READ | PROT_WRITE | PROT_EXEC);
+    uintptr_t cur = (uintptr_t)addr & ~(box64_pagesize-1);
+    uintptr_t end = ALIGN((uintptr_t)addr + size);
+
+    LOCK_PROT();
+    while(cur < end) {
+        uintptr_t bend;
+        uint32_t old_prot = 0;
+        rb_get_end(memprot, cur, &old_prot, &bend);
+        if(bend > end) bend = end;
+        if(old_prot & PROT_NOPROT) {
+            cur = bend;
+            continue;
+        }
+        uint32_t new_prot = real_prot | (old_prot & PROT_CUSTOM);
+        if(new_prot != old_prot)
+            rb_set(memprot, cur, bend, new_prot);
+        cur = bend;
+    }
+    UNLOCK_PROT();
+
+    if(box64_wine)
+        dynarec_log(LOG_DEBUG, "Wine vprot update %p:%p win=0x%x unix=0x%x real=0x%x reason=%u\n",
+                    addr, (void*)((uintptr_t)addr + size - 1), win_prot, unix_prot, real_prot, reason);
+}
+
 static void setProtection_generic(uintptr_t addr, size_t size, uint32_t prot, mem_flag_t flag)
 {
     if(!size)
         return;
     addr &= ~(box64_pagesize-1);
     size = ALIGN(size);
-    if(!prot) {
+    uint32_t custom = prot & PROT_CUSTOM;
+    uint32_t real_prot = prot & ~PROT_CUSTOM;
+    if(custom && !real_prot) {
+        LOCK_PROT();
+        ++setting_prot;
+        uintptr_t cur = addr & ~(box64_pagesize-1);
+        uintptr_t end = ALIGN(cur+size);
+        rb_set(mapallmem, cur, end, flag);
+        while(cur < end) {
+            uintptr_t bend;
+            uint32_t old_prot = 0;
+            rb_get_end(memprot, cur, &old_prot, &bend);
+            if(bend>end) bend = end;
+            uint32_t new_prot = (old_prot & ~PROT_CUSTOM) | custom | (old_prot & (PROT_CUSTOM & ~custom));
+            rb_set(memprot, cur, bend, new_prot);
+            cur = bend;
+        }
+        --setting_prot;
+        UNLOCK_PROT();
+    }
+    else if(!prot) {
         LOCK_PROT();
         rb_set(mapallmem, addr, addr+size, flag);
         rb_unset(memprot, addr, addr+size);
@@ -2709,12 +2760,26 @@ static void setProtection_generic(uintptr_t addr, size_t size, uint32_t prot, me
 void setProtection(uintptr_t addr, size_t size, uint32_t prot)
 {
     size = ALIGN(size);
+    uint32_t custom = prot & PROT_CUSTOM;
+    uint32_t real_prot = prot & ~PROT_CUSTOM;
     LOCK_PROT();
     ++setting_prot;
     uintptr_t cur = addr & ~(box64_pagesize-1);
     uintptr_t end = ALIGN(cur+size);
     rb_set(mapallmem, cur, end, MEM_ALLOCATED);
-    rb_set(memprot, cur, end, prot);
+    if(custom && !real_prot) {
+        while(cur < end) {
+            uintptr_t bend;
+            uint32_t old_prot = 0;
+            rb_get_end(memprot, cur, &old_prot, &bend);
+            if(bend>end) bend = end;
+            uint32_t new_prot = (old_prot & ~PROT_CUSTOM) | custom | (old_prot & (PROT_CUSTOM & ~custom));
+            rb_set(memprot, cur, bend, new_prot);
+            cur = bend;
+        }
+    } else {
+        rb_set(memprot, cur, end, prot);
+    }
     --setting_prot;
     UNLOCK_PROT();
 }
@@ -2758,6 +2823,39 @@ void refreshProtection(uintptr_t addr)
         dynarec_log(LOG_DEBUG, "refreshProtection(%p): %p/0x%x (ret=%d/%s)\n", (void*)addr, (void*)(addr&~(box64_pagesize-1)), prot, ret, ret?strerror(errno):"ok");
     }
     UNLOCK_PROT();
+}
+
+int refreshProtectionFromMap(uintptr_t addr)
+{
+#ifndef _WIN32
+    FILE *f = fopen("/proc/self/maps", "r");
+    if(!f)
+        return 0;
+
+    char buf[500];
+    uintptr_t page = addr & ~(box64_pagesize-1);
+    while(fgets(buf, sizeof(buf), f)) {
+        char r, w, x;
+        uintptr_t s, e;
+        if(sscanf(buf, "%lx-%lx %c%c%c", &s, &e, &r, &w, &x)!=5)
+            continue;
+        if(addr < s || addr >= e)
+            continue;
+
+        uint32_t host_prot = ((r=='r')?PROT_READ:0)|((w=='w')?PROT_WRITE:0)|((x=='x')?PROT_EXEC:0);
+        LOCK_PROT();
+        uint32_t old = rb_get(memprot, addr);
+        uint32_t dyn = old & PROT_DYN;
+        rb_set(memprot, page, page + box64_pagesize, host_prot | dyn);
+        UNLOCK_PROT();
+        fclose(f);
+        dynarec_log(LOG_INFO, "refreshProtectionFromMap(%p): old=0x%x host=0x%x dyn=0x%x new=0x%x\n",
+            (void*)addr, old, host_prot, dyn, host_prot | dyn);
+        return 1;
+    }
+    fclose(f);
+#endif
+    return 0;
 }
 
 void allocProtection(uintptr_t addr, size_t size, uint32_t prot)
@@ -2859,6 +2957,16 @@ uint32_t getProtection_fast(uintptr_t addr)
     uint32_t ret = rb_get(memprot, addr);
     UNLOCK_PROT_FAST();
     return ret;
+}
+
+uint32_t getProtection_effective(uintptr_t addr)
+{
+    return getProtection(addr) & ~PROT_CUSTOM;
+}
+
+uint32_t getProtection_fast_effective(uintptr_t addr)
+{
+    return getProtection_fast(addr) & ~PROT_CUSTOM;
 }
 
 int getMmapped(uintptr_t addr)

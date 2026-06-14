@@ -474,8 +474,16 @@ dynablock_t* FillBlock64(uintptr_t addr, int is32bits, int inst_max, int is_new,
         return NULL;
     }
 #ifndef _WIN32
-    if((getProtection_fast(addr)&req_prot)!=req_prot) {// cannot be run, get out of the Dynarec
-        dynarec_log(LOG_DEBUG, "Not creating dynablock at %p because EXEC protection is missing\n", (void*)addr);
+    uint32_t start_raw_prot = getProtection_fast(addr);
+    uint32_t start_eff_prot = start_raw_prot & ~PROT_CUSTOM;
+    if((start_eff_prot&req_prot)!=req_prot && (start_raw_prot&PROT_NEVERCLEAN)) {
+        refreshProtectionFromMap(addr);
+        start_raw_prot = getProtection_fast(addr);
+        start_eff_prot = start_raw_prot & ~PROT_CUSTOM;
+    }
+    if((start_eff_prot&req_prot)!=req_prot) {// cannot be run, get out of the Dynarec
+        dynarec_log(LOG_DEBUG, "Not creating dynablock at %p because EXEC protection is missing (raw=0x%x effective=0x%x req=0x%x)\n",
+            (void*)addr, start_raw_prot, start_eff_prot, req_prot);
         return NULL;
     }
 #endif

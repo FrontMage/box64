@@ -44,7 +44,13 @@ static int dynarec_can_read_window(uintptr_t addr, uintptr_t size)
 
     uintptr_t cur = addr;
     while(1) {
-        if(!(getProtection(cur) & PROT_READ))
+        uint32_t prot = getProtection_effective(cur);
+        if(!(prot & PROT_READ)) {
+            uint32_t raw = getProtection(cur);
+            if((raw & PROT_NEVERCLEAN) && refreshProtectionFromMap(cur))
+                prot = getProtection_effective(cur);
+        }
+        if(!(prot & PROT_READ))
             return 0;
         uintptr_t page_end = (cur & ~(box64_pagesize - 1)) + box64_pagesize - 1;
         if(end <= page_end)
@@ -139,15 +145,26 @@ uintptr_t native_pass(dynarec_native_t* dyn, uintptr_t addr, int alternate, int 
         int stop_for_guard = 0;
         if(cur_page != ((addr)&~(box64_pagesize-1))) {
             cur_page = (addr)&~(box64_pagesize-1);
-            uint32_t prot = getProtection(addr);
+            uint32_t raw_prot = getProtection(addr);
+            uint32_t prot = raw_prot & ~PROT_CUSTOM;
+            if(!(prot&PROT_READ) && (raw_prot&PROT_NEVERCLEAN) && refreshProtectionFromMap(addr)) {
+                raw_prot = getProtection(addr);
+                prot = raw_prot & ~PROT_CUSTOM;
+            }
             if(!(prot&PROT_READ) || !(prot&PROT_EXEC) || checkInHotPage(addr) || (addr>dyn->end)) {
                 stop_for_guard = 1;
             }
-            if(prot&PROT_NEVERCLEAN)
+            if(raw_prot&PROT_NEVERCLEAN)
                 dyn->always_test = 1;
         }
         if(stop_for_guard) {
             dynarec_log(LOG_INFO, "Stopping dynablock because of protection/hotpage/mmap/decode-window at %p -> %p inst=%d\n", (void*)dyn->start, (void*)addr, ninst);
+            need_epilog = 1;
+            break;
+        }
+        if(!dynarec_can_read_window(addr, 15)) {
+            dynarec_log(LOG_INFO, "Stopping dynablock before decode-window read at %p -> %p inst=%d\n", (void*)dyn->start, (void*)addr, ninst);
+            ok = 0;
             need_epilog = 1;
             break;
         }
@@ -393,7 +410,7 @@ uintptr_t native_pass(dynarec_native_t* dyn, uintptr_t addr, int alternate, int 
         }
         #else
         // check if block need to be stopped, because it's a 00 00 opcode (unreadeable is already checked earlier)
-        if((ok>0) && !dyn->forward && (!(getProtection(addr+3)&PROT_READ) || !(*(uint32_t*)addr))) {
+        if((ok>0) && !dyn->forward && (!(getProtection_effective(addr+3)&PROT_READ) || !(*(uint32_t*)addr))) {
             if (dyn->need_dump) dynarec_log(LOG_NONE, "Stopping block at %p reason: %s\n", (void*)addr, "Next opcode is 00 00 00 00");
             ok = 0;
             need_epilog = 1;
@@ -424,7 +441,7 @@ uintptr_t native_pass(dynarec_native_t* dyn, uintptr_t addr, int alternate, int 
                 dyn->forward_ninst = 0;
             }
             // else just continue
-        } else if (!ok && !need_epilog && BOX64DRENV(dynarec_bigblock) && (getProtection(addr + 3) & ~PROT_READ))
+        } else if (!ok && !need_epilog && BOX64DRENV(dynarec_bigblock) && (getProtection_effective(addr + 3) & ~PROT_READ))
             if(*(uint32_t*)addr!=0) {   // check if need to continue (but is next 4 bytes are 0, stop)
                 uintptr_t next = get_closest_next(dyn, addr);
                 if(next && (
@@ -439,7 +456,7 @@ uintptr_t native_pass(dynarec_native_t* dyn, uintptr_t addr, int alternate, int 
                         reset_n = get_first_jump_addr(dyn, next);
                     }
                     if (dyn->need_dump) dynarec_log(LOG_NONE, "Extend block %p, %s%p -> %p (ninst=%d, jump from %d)\n", dyn, dyn->insts[ninst].x64.has_callret ? "(opt. call) " : "", (void*)addr, (void*)next, ninst + 1, dyn->insts[ninst].x64.has_callret ? ninst : reset_n);
-                } else if (next && (int)(next - addr) < BOX64ENV(dynarec_forward) && (getProtection(next) & PROT_READ) /*BOX64DRENV(dynarec_bigblock)>=stopblock*/) {
+                } else if (next && (int)(next - addr) < BOX64ENV(dynarec_forward) && (getProtection_effective(next) & PROT_READ) /*BOX64DRENV(dynarec_bigblock)>=stopblock*/) {
                     if (!((BOX64DRENV(dynarec_bigblock) < stopblock) && !isJumpTableDefault64((void*)next))) {
                         if(dyn->forward) {
                             if(next<dyn->forward_to)

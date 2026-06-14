@@ -2981,10 +2981,17 @@ uintptr_t dynarec64_00(dynarec_arm_t* dyn, uintptr_t addr, uintptr_t ip, int nin
                     x87_forget(dyn, ninst, x3, x4, 0);
                     sse_purge07cache(dyn, ninst, x3);
                     SMEND();
-                    tmp = isSimpleWrapper(*(wrapper_t*)(addr));
+                    int force_slow_native = BOX64ENV(dynarec_no_simplewrapper);
+                    tmp = force_slow_native ? 0 : isSimpleWrapper(*(wrapper_t*)(addr));
                     if(isRetX87Wrapper(*(wrapper_t*)(addr)))
                         // return value will be on the stack, so the stack depth needs to be updated
                         x87_purgecache(dyn, ninst, 0, x3, x1, x4);
+                    if(BOX64ENV(dynarec_native_call_trace)) {
+                        const char* name = GetBridgeName((void*)ip) ?: GetNativeName(GetNativeFnc(ip), 1);
+                        MESSAGE(LOG_INFO, "Dynarec bridge native call %s at %p simpleWrapper=%d fast=%d force_slow=%d no_simplewrapper=%d\n",
+                            name?name:"(unknown)", (void*)ip, tmp, tmp?1:0, force_slow_native,
+                            BOX64ENV(dynarec_no_simplewrapper));
+                    }
                     if ((BOX64ENV(log)<2 && !BOX64ENV(rolling_log) && !BOX64ENV(dynarec_test)) && tmp) {
                         //GETIP(ip+3+8+8); // read the 0xCC
                         call_n(dyn, ninst, (void*)(addr+8), tmp);
@@ -2992,12 +2999,12 @@ uintptr_t dynarec64_00(dynarec_arm_t* dyn, uintptr_t addr, uintptr_t ip, int nin
                         addr+=8+8;
                     } else {
                         GETIP(ip+1); // read the 0xCC
-                        STORE_XEMU_CALL(xRIP);
+                        STORE_XEMU_MINIMUM(xRIP);
                         ADDx_U12(x3, xRIP, 8+8+2);    // expected return address
                         ADDx_U12(x1, xEmu, (uint32_t)offsetof(x64emu_t, ip)); // setup addr as &emu->ip
                         CALL_(const_int3, -1, x3);
                         SMWRITE2();
-                        LOAD_XEMU_CALL(xRIP);
+                        LOAD_XEMU_CALLRET(xRIP);
                         addr+=8+8;
                         CMPSx_REG(xRIP, x3);
                         B_MARK(cNE);
@@ -3058,7 +3065,8 @@ uintptr_t dynarec64_00(dynarec_arm_t* dyn, uintptr_t addr, uintptr_t ip, int nin
                 GETIP(ip);  // priviledged instruction, IP not updated
                 STORE_XEMU_CALL(xRIP);
                 MOV32w(x1, u8);
-                CALL_S(const_native_int, -1);
+                MOV64x(x2, ip);
+                CALL_S(const_native_wineint_at, -1);
                 LOAD_XEMU_CALL(xRIP);
                 LOAD_XEMU_REM();
                 TABLE64(x3, addr); // expected return address
@@ -3839,11 +3847,18 @@ uintptr_t dynarec64_00(dynarec_arm_t* dyn, uintptr_t addr, uintptr_t ip, int nin
                     // calling a native function
                     SMEND();
                     sse_purge07cache(dyn, ninst, x3);
-                    if ((BOX64ENV(log) < 2 && !BOX64ENV(rolling_log) && !BOX64ENV(dynarec_test)) && dyn->insts[ninst].natcall) {
+                    int force_slow_native = BOX64ENV(dynarec_no_simplewrapper);
+                    if ((BOX64ENV(log) < 2 && !BOX64ENV(rolling_log) && !BOX64ENV(dynarec_test) && !force_slow_native) && dyn->insts[ninst].natcall) {
                         tmp=isSimpleWrapper(*(wrapper_t*)(dyn->insts[ninst].natcall+2));
                     } else
                         tmp=0;
                     MESSAGE(LOG_DUMP, "Native Call to %s (retn=%d, simpleWrapper=%d)\n", GetBridgeName((void*)(dyn->insts[ninst].natcall - 1)) ?: GetNativeName(GetNativeFnc(dyn->insts[ninst].natcall - 1), 1), dyn->insts[ninst].retn, tmp);
+                    if(BOX64ENV(dynarec_native_call_trace) && dyn->insts[ninst].natcall) {
+                        const char* name = GetBridgeName((void*)(dyn->insts[ninst].natcall - 1)) ?: GetNativeName(GetNativeFnc(dyn->insts[ninst].natcall - 1), 1);
+                        MESSAGE(LOG_INFO, "Dynarec native call %s at %p retn=%d simpleWrapper=%d fast=%d force_slow=%d no_simplewrapper=%d\n",
+                            name?name:"(unknown)", (void*)(addr-1), dyn->insts[ninst].retn, tmp, tmp?1:0, force_slow_native,
+                            BOX64ENV(dynarec_no_simplewrapper));
+                    }
                     if(dyn->insts[ninst].natcall && isRetX87Wrapper(*(wrapper_t*)(dyn->insts[ninst].natcall+2)))
                     // return value will be on the stack, so the stack depth needs to be updated
                         x87_purgecache(dyn, ninst, 0, x3, x1, x4);
@@ -3855,11 +3870,11 @@ uintptr_t dynarec64_00(dynarec_arm_t* dyn, uintptr_t addr, uintptr_t ip, int nin
                         dyn->last_ip = addr;
                     } else {
                         GETIP_(dyn->insts[ninst].natcall); // read the 0xCC already
-                        STORE_XEMU_CALL(xRIP);
+                        STORE_XEMU_MINIMUM(xRIP);
                         ADDx_U12(x1, xEmu, (uint32_t)offsetof(x64emu_t, ip)); // setup addr as &emu->ip
                         CALL_S(const_int3, -1);
                         SMWRITE2();
-                        LOAD_XEMU_CALL(xRIP);
+                        LOAD_XEMU_CALLRET(xRIP);
                         // in case of dyn->need_reloc, the previous GETIP_ will end up in a TABLE64 that will generate a RELOC_CANCELBLOCK as natcall will be out of the mmap space anyway
                         MOV64x(x3, dyn->insts[ninst].natcall);
                         ADDx_U12(x3, x3, 2+8+8);

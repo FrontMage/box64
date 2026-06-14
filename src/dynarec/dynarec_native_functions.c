@@ -266,6 +266,11 @@ void native_int(x64emu_t* emu, int num)
     emu->test.test = 0;
     EmitInterruption(emu, num, (void*)R_RIP);
 }
+void native_wineint_at(x64emu_t* emu, int num, uintptr_t interrupt_ip)
+{
+    emu->test.test = 0;
+    EmitWineIntAt(emu, num, (void*)R_RIP, interrupt_ip);
+}
 #ifndef _WIN32
 void native_wineint(x64emu_t* emu, int num)
 {

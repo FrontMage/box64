@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/mman.h>
 #include <ucontext.h>
 #include <setjmp.h>
@@ -23,8 +24,290 @@
 #include "signals.h"
 #include "libtools/signal_private.h"
 #include "box64cpu_util.h"
+#include "env.h"
+
+#define IMAGE_DOS_SIGNATURE         0x5A4D
+#define IMAGE_NT_SIGNATURE          0x00004550
+#define IMAGE_SCN_MEM_EXECUTE       0x20000000
+
+typedef struct pe_dos_header_s {
+    uint16_t e_magic;
+    uint8_t  unused[58];
+    int32_t  e_lfanew;
+} pe_dos_header_t;
+
+typedef struct pe_file_header_s {
+    uint16_t Machine;
+    uint16_t NumberOfSections;
+    uint32_t TimeDateStamp;
+    uint32_t PointerToSymbolTable;
+    uint32_t NumberOfSymbols;
+    uint16_t SizeOfOptionalHeader;
+    uint16_t Characteristics;
+} pe_file_header_t;
+
+typedef struct pe_section_header_s {
+    uint8_t  Name[8];
+    uint32_t VirtualSize;
+    uint32_t VirtualAddress;
+    uint32_t SizeOfRawData;
+    uint32_t PointerToRawData;
+    uint32_t PointerToRelocations;
+    uint32_t PointerToLinenumbers;
+    uint16_t NumberOfRelocations;
+    uint16_t NumberOfLinenumbers;
+    uint32_t Characteristics;
+} pe_section_header_t;
+
+static int ntdll_probe_checkexec_hot_addr(uintptr_t addr)
+{
+    return addr >= 0x140000000ULL && addr < 0x145900000ULL;
+}
+
+static int ntdll_probe_checkexec_parse_map_line(const char* line, uintptr_t* start, uintptr_t* end,
+                                                char* perms, size_t perms_sz,
+                                                unsigned long long* offset,
+                                                unsigned long long* inode,
+                                                char* path, size_t path_sz)
+{
+    unsigned long long s = 0, e = 0, o = 0, ino = 0;
+    char p[8] = {0};
+    char dev[32] = {0};
+    char name[512] = {0};
+    int n = sscanf(line, "%llx-%llx %7s %llx %31s %llu %511[^\n]", &s, &e, p, &o, dev, &ino, name);
+    if(n < 6)
+        return 0;
+    if(start) *start = (uintptr_t)s;
+    if(end) *end = (uintptr_t)e;
+    if(perms && perms_sz) {
+        strncpy(perms, p, perms_sz - 1);
+        perms[perms_sz - 1] = 0;
+    }
+    if(offset) *offset = o;
+    if(inode) *inode = ino;
+    if(path && path_sz) {
+        path[0] = 0;
+        if(n >= 7) {
+            strncpy(path, name, path_sz - 1);
+            path[path_sz - 1] = 0;
+        }
+    }
+    return 1;
+}
+
+static const char* ntdll_probe_checkexec_tag(const uint8_t* b, size_t n)
+{
+    if(!b || !n)
+        return "unreadable";
+    if(n >= 2 && b[0] == 0x0f && b[1] == 0x05)
+        return "syscall";
+    if(n >= 2 && b[0] == 0x0f && b[1] == 0x08)
+        return "invd";
+    if(n >= 2 && b[0] == 0x0f && b[1] == 0x09)
+        return "wbinvd";
+    if(n >= 2 && b[0] == 0xcd) {
+        if(b[1] == 0x2c)
+            return "int2c";
+        if(b[1] == 0x2d)
+            return "int2d";
+        if(b[1] == 0x29)
+            return "int29";
+        return "int";
+    }
+    if(b[0] == 0xcc)
+        return "int3";
+    if(b[0] == 0xc3 || b[0] == 0xcb)
+        return "ret";
+    if(b[0] == 0xe9 || b[0] == 0xeb || (n >= 2 && b[0] == 0xff && (b[1] & 0x38) == 0x20))
+        return "jmp";
+    if(n >= 8 && b[0] == 0x4c && b[1] == 0x8b && b[2] == 0xd1 && b[3] == 0xb8)
+        return "ntdll_syscall_thunk";
+    return "other";
+}
+
+static int ntdll_probe_checkexec_lookup(uintptr_t addr, uintptr_t* start, uintptr_t* end,
+                                        char* perms, size_t perms_sz,
+                                        unsigned long long* offset,
+                                        unsigned long long* inode,
+                                        char* path, size_t path_sz,
+                                        uintptr_t* alias_addr, char* alias_perms, size_t alias_perms_sz,
+                                        char* alias_path, size_t alias_path_sz)
+{
+    FILE* maps = fopen("/proc/self/maps", "r");
+    if(!maps)
+        return 0;
+    char line[1024];
+    uintptr_t ms = 0, me = 0;
+    unsigned long long mo = 0, mi = 0;
+    char mp[8] = {0};
+    char mpath[512] = {0};
+    int found = 0;
+    while(fgets(line, sizeof(line), maps)) {
+        uintptr_t s = 0, e = 0;
+        unsigned long long o = 0, ino = 0;
+        char p[8] = {0};
+        char name[512] = {0};
+        if(!ntdll_probe_checkexec_parse_map_line(line, &s, &e, p, sizeof(p), &o, &ino, name, sizeof(name)))
+            continue;
+        if(addr < s || addr >= e)
+            continue;
+        ms = s; me = e; mo = o; mi = ino;
+        strncpy(mp, p, sizeof(mp) - 1);
+        strncpy(mpath, name, sizeof(mpath) - 1);
+        found = 1;
+        break;
+    }
+    if(found && alias_addr) {
+        *alias_addr = 0;
+        if(alias_perms && alias_perms_sz) alias_perms[0] = 0;
+        if(alias_path && alias_path_sz) alias_path[0] = 0;
+        if(mi) {
+            unsigned long long target_offset = mo + (addr - ms);
+            rewind(maps);
+            while(fgets(line, sizeof(line), maps)) {
+                uintptr_t s = 0, e = 0;
+                unsigned long long o = 0, ino = 0;
+                char p[8] = {0};
+                char name[512] = {0};
+                if(!ntdll_probe_checkexec_parse_map_line(line, &s, &e, p, sizeof(p), &o, &ino, name, sizeof(name)))
+                    continue;
+                if(ino != mi || target_offset < o || target_offset >= o + (e - s) || !strchr(p, 'r'))
+                    continue;
+                *alias_addr = s + (target_offset - o);
+                if(alias_perms && alias_perms_sz) {
+                    strncpy(alias_perms, p, alias_perms_sz - 1);
+                    alias_perms[alias_perms_sz - 1] = 0;
+                }
+                if(alias_path && alias_path_sz) {
+                    strncpy(alias_path, name, alias_path_sz - 1);
+                    alias_path[alias_path_sz - 1] = 0;
+                }
+                break;
+            }
+        }
+    }
+    fclose(maps);
+    if(!found)
+        return 0;
+    if(start) *start = ms;
+    if(end) *end = me;
+    if(perms && perms_sz) {
+        strncpy(perms, mp, perms_sz - 1);
+        perms[perms_sz - 1] = 0;
+    }
+    if(offset) *offset = mo;
+    if(inode) *inode = mi;
+    if(path && path_sz) {
+        strncpy(path, mpath, path_sz - 1);
+        path[path_sz - 1] = 0;
+    }
+    return 1;
+}
+
+static void ntdll_probe_trace_checkexec(const char* stage, uintptr_t addr, uint32_t raw, uint32_t effective, int refreshed)
+{
+    if(!BOX64ENV(wine_ntdll_probe_trace) || !addr)
+        return;
+
+    uintptr_t start = 0, end = 0, alias_addr = 0;
+    unsigned long long offset = 0, inode = 0;
+    char perms[8] = {0};
+    char path[512] = {0};
+    char alias_perms[8] = {0};
+    char alias_path[512] = {0};
+    int found = ntdll_probe_checkexec_lookup(addr, &start, &end, perms, sizeof(perms), &offset, &inode,
+                                             path, sizeof(path), &alias_addr, alias_perms, sizeof(alias_perms),
+                                             alias_path, sizeof(alias_path));
+    if(!ntdll_probe_checkexec_hot_addr(addr) && (!found || !(strstr(path, "tmpmap") || strstr(path, "ntdll.dll") || strstr(path, "crypt32.dll") || strstr(path, "WowClassic.exe") || strstr(path, "wowclassic"))))
+        return;
+
+    printf_log(LOG_INFO, "%04d|NTDLL_PROBE_CHECKEXEC stage=%s addr=%p raw=0x%x effective=0x%x neverclean=%d refreshed=%d map=%p-%p perms=%s off=0x%llx inode=%llu path=%s alias=%p alias_perms=%s alias_path=%s\n",
+        GetTID(), stage, (void*)addr, raw, effective, !!(raw & PROT_NEVERCLEAN), refreshed,
+        found?(void*)start:NULL, found?(void*)end:NULL, found?perms:"-",
+        found?offset:0, found?inode:0, found?path:"-", (void*)alias_addr,
+        alias_perms[0]?alias_perms:"-", alias_path[0]?alias_path:"-");
+
+    uintptr_t read_addr = 0;
+    if(raw & PROT_READ)
+        read_addr = addr;
+    else if(alias_addr && (getProtection(alias_addr) & PROT_READ))
+        read_addr = alias_addr;
+    if(!read_addr)
+        return;
+    uint8_t bytes[16] = {0};
+    memcpy(bytes, (void*)read_addr, sizeof(bytes));
+    const char* tag = ntdll_probe_checkexec_tag(bytes, sizeof(bytes));
+    printf_log(LOG_INFO, "%04d|NTDLL_PROBE_CHECKEXEC_BYTES stage=%s addr=%p read_addr=%p tag=%s bytes=%02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
+        GetTID(), stage, (void*)addr, (void*)read_addr, tag,
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]);
+    if(found && strstr(path, "tmpmap") && strcmp(tag, "other") && strcmp(tag, "unreadable"))
+        printf_log(LOG_INFO, "%04d|NTDLL_PRIVATE_THUNK_PROBE stage=checkexec addr=%p tag=%s path=%s alias=%p alias_path=%s\n",
+            GetTID(), (void*)addr, tag, path, (void*)alias_addr, alias_path);
+}
 
 void my_sigactionhandler_oldcode(x64emu_t* emu, int32_t sig, int simple, siginfo_t* info, void * ucntx, int* old_code, void* cur_db, uintptr_t x64pc);
+
+static int path_looks_like_wine_pe(const char* path)
+{
+    if(!path)
+        return 0;
+    const char* ext = strrchr(path, '.');
+    if(!ext || (strcasecmp(ext, ".dll") && strcasecmp(ext, ".exe")))
+        return 0;
+    return strstr(path, "/x86_64-windows/") || strstr(path, "/i386-windows/") || strstr(path, "\\windows\\");
+}
+
+static int reconcile_wine_pe_exec_protection(uintptr_t addr, uint32_t before)
+{
+    const char* filename = NULL;
+    uintptr_t start = 0;
+    if(!IsAddrFileMapped(addr, &filename, &start) || !path_looks_like_wine_pe(filename))
+        return 0;
+    if(!(getProtection_effective(start) & PROT_READ))
+        return 0;
+
+    pe_dos_header_t* dos = (pe_dos_header_t*)start;
+    if(dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 || dos->e_lfanew > 0x10000)
+        return 0;
+
+    uint8_t* nt = (uint8_t*)(start + dos->e_lfanew);
+    if(*(uint32_t*)nt != IMAGE_NT_SIGNATURE)
+        return 0;
+
+    pe_file_header_t* file = (pe_file_header_t*)(nt + sizeof(uint32_t));
+    if(!file->NumberOfSections || file->NumberOfSections > 96)
+        return 0;
+
+    pe_section_header_t* section = (pe_section_header_t*)((uint8_t*)file + sizeof(*file) + file->SizeOfOptionalHeader);
+    uintptr_t rva = addr - start;
+    for(uint16_t i = 0; i < file->NumberOfSections; ++i) {
+        uint32_t vsize = section[i].VirtualSize ? section[i].VirtualSize : section[i].SizeOfRawData;
+        if(rva < section[i].VirtualAddress || rva >= section[i].VirtualAddress + vsize)
+            continue;
+        if(!(section[i].Characteristics & IMAGE_SCN_MEM_EXECUTE))
+            return 0;
+
+        uintptr_t sec_start = start + section[i].VirtualAddress;
+        size_t sec_size = vsize;
+        uint32_t new_prot = (before | PROT_READ | PROT_EXEC) & ~PROT_CUSTOM;
+        if(!new_prot)
+            new_prot = PROT_READ | PROT_EXEC;
+        updateProtection(sec_start, sec_size, new_prot);
+        #ifdef DYNAREC
+        if(BOX64ENV(dynarec))
+            addDBFromAddressRange(sec_start, sec_size);
+        #endif
+        uint32_t after = getProtection_effective(addr);
+        char secname[9] = {0};
+        memcpy(secname, section[i].Name, sizeof(section[i].Name));
+        printf_log(LOG_INFO, "%04d|CheckExec PE exec reconcile: addr=%p file=%s section=%s old_prot=0x%x new_prot=0x%x\n",
+            GetTID(), (void*)addr, filename, secname, before, after);
+        return (after & (PROT_EXEC | PROT_READ)) == (PROT_EXEC | PROT_READ);
+    }
+    return 0;
+}
+
 void EmitSignal(x64emu_t* emu, int sig, void* addr, int code)
 {
     siginfo_t info = { 0 };
@@ -114,9 +397,43 @@ void CheckExec(x64emu_t* emu, uintptr_t addr)
 {
     if (box64_pagesize != 4096)
         return; // disabling the test, 4K pagesize simlation isn't good enough for this
-    while ((getProtection/*_fast*/(addr) & (PROT_EXEC | PROT_READ)) != (PROT_EXEC | PROT_READ)) {
+    while ((getProtection_effective(addr) & (PROT_EXEC | PROT_READ)) != (PROT_EXEC | PROT_READ)) {
+        uintptr_t fault_ip = addr;
+        uint32_t before_raw = getProtection(addr);
+        uint32_t before = before_raw & ~PROT_CUSTOM;
+        ntdll_probe_trace_checkexec("before_refresh", addr, before_raw, before, 0);
+        if(!before && (before_raw & PROT_NEVERCLEAN) && refreshProtectionFromMap(addr)) {
+            before_raw = getProtection(addr);
+            before = before_raw & ~PROT_CUSTOM;
+            ntdll_probe_trace_checkexec("after_refresh", addr, before_raw, before, 1);
+            if((before & (PROT_EXEC | PROT_READ)) == (PROT_EXEC | PROT_READ)) {
+                printf_log(LOG_INFO, "%04d|CheckExec recovered effective protection from maps: addr=%p raw=0x%x effective=0x%x\n",
+                    GetTID(), (void*)addr, before_raw, before);
+                return;
+            }
+        }
+        if(reconcile_wine_pe_exec_protection(addr, before)) {
+            ntdll_probe_trace_checkexec("after_pe_reconcile", addr, getProtection(addr), getProtection_effective(addr), 0);
+            return;
+        }
         R_RIP = addr; // incase there is a slight difference
+        ntdll_probe_trace_checkexec("before_emit", addr, before_raw, before, 0);
         EmitSignal(emu, X64_SIGSEGV, (void*)addr, 0xecec);
+        refreshProtectionFromMap(addr);
+        uint32_t after_raw = getProtection(addr);
+        uint32_t after = after_raw & ~PROT_CUSTOM;
+        ntdll_probe_trace_checkexec("after_emit", addr, after_raw, after, 1);
+        if(emu->quit)
+            return;
+        if(R_RIP != fault_ip) {
+            printf_log(LOG_INFO, "%04d|CheckExec context advanced: fault_ip=%p new_ip=%p before_raw=0x%x before_effective=0x%x after_raw=0x%x after_effective=0x%x\n",
+                GetTID(), (void*)fault_ip, (void*)R_RIP, before_raw, before, after_raw, after);
+            ntdll_probe_trace_checkexec("context_advanced_newip", R_RIP, getProtection(R_RIP), getProtection_effective(R_RIP), 0);
+            return;
+        }
+        if(before == after)
+            printf_log(LOG_INFO, "%04d|CheckExec retry without effective prot change: fault_ip=%p raw=0x%x effective=0x%x\n",
+                GetTID(), (void*)fault_ip, after_raw, after);
     }
 }
 
@@ -137,6 +454,22 @@ void EmitInterruption(x64emu_t* emu, int num, void* addr)
         printf_log(LOG_NONE, "Emit Interruption 0x%x at IP=%p(%s / %s) / addr=%p\n", num, (void*)R_RIP, x64name ? x64name : "???", elfname ? elfname : "?", addr);
     }
     my_sigactionhandler_oldcode(emu, X64_SIGSEGV, 0, &info, NULL, NULL, NULL, R_RIP);
+}
+
+extern __thread uintptr_t box64_guest_interrupt_ip;
+
+void EmitWineIntAt(x64emu_t* emu, int num, void* addr, uintptr_t interrupt_ip)
+{
+    uintptr_t old_interrupt_ip = box64_guest_interrupt_ip;
+    box64_guest_interrupt_ip = interrupt_ip;
+    if(BOX64ENV(wine_exception_trace))
+        printf_log(LOG_INFO, "%04d|WINE_INT emit int=0x%x interrupt_ip=%p current_rip=%p addr=%p\n",
+            GetTID(), num, (void*)interrupt_ip, (void*)R_RIP, addr);
+    EmitInterruption(emu, num, addr);
+    if(BOX64ENV(wine_exception_trace))
+        printf_log(LOG_INFO, "%04d|WINE_INT return int=0x%x interrupt_ip=%p new_rip=%p new_rsp=%p\n",
+            GetTID(), num, (void*)interrupt_ip, (void*)R_RIP, (void*)R_RSP);
+    box64_guest_interrupt_ip = old_interrupt_ip;
 }
 
 void EmitDiv0(x64emu_t* emu, void* addr, int code)
@@ -295,4 +628,3 @@ void EmitWineInt(x64emu_t* emu, int num, void* addr)
         fpu_xrstor_mask(emu, xstate, 0, 0b111);
     }
 }
-

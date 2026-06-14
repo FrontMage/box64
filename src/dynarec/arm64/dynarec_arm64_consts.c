@@ -53,6 +53,7 @@ uintptr_t getConst(arm64_consts_t which)
         case const_native_gpf: return (uintptr_t)native_gpf;
         case const_native_int3: return (uintptr_t)native_int3;
         case const_native_int: return (uintptr_t)native_int;
+        case const_native_wineint_at: return (uintptr_t)native_wineint_at;
         case const_native_div0: return (uintptr_t)native_div0;
         case const_native_frstor16: return (uintptr_t)native_frstor16;
         case const_native_fsave16: return (uintptr_t)native_fsave16;

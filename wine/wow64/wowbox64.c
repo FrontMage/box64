@@ -151,6 +151,27 @@ void box_to_fpu(WOW64_CONTEXT* ctx, x64emu_t* emu)
     memcpy(fpu->XmmRegisters, emu->xmm, sizeof(emu->xmm));
 }
 
+static void box_to_wow64_context(WOW64_CONTEXT* ctx, x64emu_t* emu)
+{
+    ctx->Eax = R_EAX;
+    ctx->Ebx = R_EBX;
+    ctx->Ecx = R_ECX;
+    ctx->Edx = R_EDX;
+    ctx->Esi = R_ESI;
+    ctx->Edi = R_EDI;
+    ctx->Ebp = R_EBP;
+    ctx->Eip = R_RIP;
+    ctx->Esp = R_ESP;
+    ctx->SegCs = R_CS & 0xffff;
+    ctx->SegDs = R_DS & 0xffff;
+    ctx->SegEs = R_ES & 0xffff;
+    ctx->SegFs = R_FS & 0xffff;
+    ctx->SegGs = R_GS & 0xffff;
+    ctx->SegSs = R_SS & 0xffff;
+    ctx->EFlags = emu->eflags.x64;
+    box_to_fpu(ctx, emu);
+}
+
 static NTSTATUS invalidate_mapped_section(PVOID addr)
 {
     MEMORY_BASIC_INFORMATION mem_info;
@@ -310,26 +331,23 @@ NTSTATUS WINAPI BTCpuResetToConsistentState(EXCEPTION_POINTERS* ptrs)
     x64emu_t* emu = NtCurrentTeb()->TlsSlots[WOW64_TLS_EMU];
     EXCEPTION_RECORD* rec = ptrs->ExceptionRecord;
     CONTEXT* ctx = ptrs->ContextRecord;
+    CONTEXT* entry_ctx = NtCurrentTeb()->TlsSlots[WOW64_TLS_ENTRY_CONTEXT];
+    WOW64_CPURESERVED* cpu = NtCurrentTeb()->TlsSlots[WOW64_TLS_CPURESERVED];
+    WOW64_CONTEXT* wow_ctx = cpu ? (WOW64_CONTEXT*)(cpu + 1) : NULL;
+    void* native_pc = ULongToPtr(ctx->Pc);
 
-    if (rec->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) {
-        dynablock_t* db = NULL;
-        void* addr = NULL;
-        uint32_t prot;
-
-        if (rec->NumberParameters == 2 && rec->ExceptionInformation[0] == 1)
-            addr = ULongToPtr(rec->ExceptionInformation[1]);
-
-        if (addr) {
-            unprotectDB((uintptr_t)addr, 1, 1); // unprotect 1 byte... But then, the whole page will be unprotected
-            NtContinue(ctx, FALSE);
-        }
-    }
-
-    if (!box64_is_addr_in_jit(ULongToPtr(ctx->Pc)))
+    if (!box64_is_addr_in_jit(native_pc))
         return STATUS_SUCCESS;
 
+    if (emu && wow_ctx) {
+        box_to_wow64_context(wow_ctx, emu);
+        rec->ExceptionAddress = ULongToPtr(wow_ctx->Eip);
+        NtSetInformationThread(GetCurrentThread(), ThreadWow64Context, wow_ctx, sizeof(*wow_ctx));
+    }
+
     /* Replace the host context with one captured before JIT entry so host code can unwind */
-    memcpy(ctx, NtCurrentTeb()->TlsSlots[WOW64_TLS_ENTRY_CONTEXT], sizeof(*ctx));
+    if (entry_ctx)
+        memcpy(ctx, entry_ctx, sizeof(*ctx));
     return STATUS_SUCCESS;
 }
 

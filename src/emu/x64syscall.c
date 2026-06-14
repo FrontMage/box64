@@ -992,11 +992,10 @@ void EXPORT x64Syscall_linux(x64emu_t *emu)
             break;
         #endif
         case 449:
-            #if defined(__NR_futex_waitv) && !defined(BAD_SIGNAL)
-            S_RAX = syscall(__NR_futex_waitv, R_RDI, R_RSI, R_RDX, R_R10, R_R8);
-            #else
+            /* Android/Y700 seccomp kills the process on futex_waitv probing.
+             * Let Proton/Wine see an unsupported kernel instead of forwarding
+             * the host syscall and dying with SIGSYS. */
             S_RAX = -ENOSYS;
-            #endif
             break;
         default:
             printf_log(LOG_INFO, "Warning: Unsupported Syscall 0x%02Xh (%d)\n", s, s);
@@ -1325,12 +1324,10 @@ long EXPORT my_syscall(x64emu_t *emu)
             break;
         #endif
         case 449:
-            #if defined(__NR_futex_waitv) && !defined(BAD_SIGNAL)
-            return syscall(__NR_futex_waitv, R_RSI, R_RDX, R_RCX, R_R8, R_R9);
-            #else
+            /* See the raw syscall path above: do not forward futex_waitv on
+             * Android devices where the seccomp policy kills the probe. */
             errno = ENOSYS;
             return -1;
-            #endif
         default:
             if(!(warned&(1<<s))) {
                 printf_log(LOG_INFO, "Warning: Unsupported libc Syscall 0x%02X (%d)\n", s, s);

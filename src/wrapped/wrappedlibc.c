@@ -88,6 +88,7 @@ extern int _nl_msg_cat_cntr __attribute__((weak));
 #include "globalsymbols.h"
 #include "env.h"
 #include "wine_tools.h"
+#include "custommem.h"
 #include "pe_tools.h"
 #include "cleanup.h"
 #include "random.h"
@@ -3482,6 +3483,15 @@ EXPORT void* my____brk_addr = NULL;
 void EXPORT my_longjmp(x64emu_t* emu, /*struct __jmp_buf_tag __env[1]*/void *p, int32_t __val)
 {
     jump_buff_x64_t *jpbuff = &((__jmp_buf_tag_t*)p)->__jmpbuf;
+    if(BOX64ENV(wine_exception_trace)) {
+        printf_log(LOG_INFO, "%04d|JMP_TRACE longjmp buf=%p val=%d saved_rip=%p saved_rsp=%p saved_rbp=%p cur_rip=%p cur_rsp=%p saved_rip_prot=0x%x saved_bridge=%s saved_name=%s mask_saved=%d quitonlongjmp=%d\n",
+            GetTID(), p, __val, (void*)jpbuff->save_rip, (void*)jpbuff->save_rsp,
+            (void*)jpbuff->save_rbp, (void*)R_RIP, (void*)R_RSP,
+            jpbuff->save_rip?getProtection(jpbuff->save_rip):0,
+            jpbuff->save_rip?(getBridgeName((void*)jpbuff->save_rip)?: "-"):"-",
+            jpbuff->save_rip?getAddrFunctionName(jpbuff->save_rip):"-",
+            ((__jmp_buf_tag_t*)p)->__mask_was_saved, emu->flags.quitonlongjmp);
+    }
     //restore  regs
     R_RBX = jpbuff->save_rbx;
     R_RBP = jpbuff->save_rbp;
@@ -3505,6 +3515,10 @@ void EXPORT my_longjmp(x64emu_t* emu, /*struct __jmp_buf_tag __env[1]*/void *p, 
 EXPORT int32_t my___sigsetjmp(x64emu_t* emu, /*struct __jmp_buf_tag __env[1]*/void *p, int savesigs)
 {
     jump_buff_x64_t *jpbuff = &((__jmp_buf_tag_t*)p)->__jmpbuf;
+    uintptr_t ret = 0;
+    uint32_t rsp_prot = getProtection(R_RSP);
+    if(rsp_prot & PROT_READ)
+        ret = *(uintptr_t*)(R_RSP);
     // save the buffer
     jpbuff->save_rbx = R_RBX;
     jpbuff->save_rbp = R_RBP;
@@ -3513,7 +3527,14 @@ EXPORT int32_t my___sigsetjmp(x64emu_t* emu, /*struct __jmp_buf_tag __env[1]*/vo
     jpbuff->save_r14 = R_R14;
     jpbuff->save_r15 = R_R15;
     jpbuff->save_rsp = R_RSP+sizeof(uintptr_t); // include "return address"
-    jpbuff->save_rip = *(uintptr_t*)(R_RSP);
+    jpbuff->save_rip = ret;
+    if(BOX64ENV(wine_exception_trace)) {
+        printf_log(LOG_INFO, "%04d|JMP_TRACE setjmp buf=%p savesigs=%d ret=%p ret_prot=0x%x ret_bridge=%s ret_name=%s cur_rip=%p cur_rsp=%p rsp_prot=0x%x save_rsp=%p need_jmpbuf=%d ready=%d\n",
+            GetTID(), p, savesigs, (void*)ret, ret?getProtection(ret):0,
+            ret?(getBridgeName((void*)ret)?: "-"):"-", ret?getAddrFunctionName(ret):"-",
+            (void*)R_RIP, (void*)R_RSP, rsp_prot, (void*)jpbuff->save_rsp,
+            emu->flags.need_jmpbuf, emu->flags.jmpbuf_ready);
+    }
     if(savesigs) {
         if(sigprocmask(SIG_SETMASK, NULL, &((__jmp_buf_tag_t*)p)->__saved_mask))
             ((__jmp_buf_tag_t*)p)->__mask_was_saved = 0;

@@ -1,16 +1,180 @@
 #include <stdint.h>
+#include <stdio.h>
+#include <string.h>
 #include <sys/mman.h>
 
 #include "debug.h"
 #include "x64emu.h"
 #include "emu/x64run_private.h"
 #include "custommem.h"
+#include "env.h"
+#include "os.h"
 
 #define OPCODE_READ  (1<<0)
 #define OPCODE_WRITE (1<<1)
 #define OPCODE_STACK (1<<2)
 
 #define MODREG  ((nextop&0xC0)==0xC0)
+
+int decode_opcode(uintptr_t rip, int is32bits);
+
+typedef struct pageend_probe_map_s {
+    uintptr_t start;
+    uintptr_t end;
+    unsigned long long offset;
+    unsigned long long inode;
+    char perms[8];
+    char path[512];
+    uintptr_t alias_addr;
+    uintptr_t alias_start;
+    uintptr_t alias_end;
+    unsigned long long alias_offset;
+    char alias_perms[8];
+    char alias_path[512];
+} pageend_probe_map_t;
+
+static int pageend_probe_parse_map_line(const char* line, uintptr_t* start, uintptr_t* end,
+                                        char* perms, size_t perms_sz, unsigned long long* offset,
+                                        unsigned long long* inode, char* path, size_t path_sz)
+{
+    char dev[32] = {0};
+    int consumed = 0;
+    int n = sscanf(line, "%lx-%lx %7s %llx %31s %llu %n",
+        start, end, perms, offset, dev, inode, &consumed);
+    if(n < 6)
+        return 0;
+    if(path && path_sz) {
+        path[0] = '\0';
+        const char* p = line + consumed;
+        while(*p == ' ' || *p == '\t')
+            ++p;
+        strncpy(path, p, path_sz - 1);
+        path[path_sz - 1] = '\0';
+        size_t len = strlen(path);
+        while(len && (path[len - 1] == '\n' || path[len - 1] == '\r'))
+            path[--len] = '\0';
+    }
+    if(perms && perms_sz)
+        perms[perms_sz - 1] = '\0';
+    return 1;
+}
+
+static int pageend_probe_lookup_map(uintptr_t addr, pageend_probe_map_t* out)
+{
+    memset(out, 0, sizeof(*out));
+    FILE* maps = fopen("/proc/self/maps", "r");
+    if(!maps)
+        return 0;
+
+    char line[1024];
+    int found = 0;
+    while(fgets(line, sizeof(line), maps)) {
+        uintptr_t start = 0, end = 0;
+        unsigned long long offset = 0, inode = 0;
+        char perms[8] = {0};
+        char path[512] = {0};
+        if(!pageend_probe_parse_map_line(line, &start, &end, perms, sizeof(perms), &offset, &inode, path, sizeof(path)))
+            continue;
+        if(addr < start || addr >= end)
+            continue;
+        out->start = start;
+        out->end = end;
+        out->offset = offset;
+        out->inode = inode;
+        strncpy(out->perms, perms, sizeof(out->perms) - 1);
+        strncpy(out->path, path, sizeof(out->path) - 1);
+        found = 1;
+        break;
+    }
+
+    if(found && out->inode) {
+        unsigned long long target_offset = out->offset + (addr - out->start);
+        rewind(maps);
+        while(fgets(line, sizeof(line), maps)) {
+            uintptr_t start = 0, end = 0;
+            unsigned long long offset = 0, inode = 0;
+            char perms[8] = {0};
+            char path[512] = {0};
+            if(!pageend_probe_parse_map_line(line, &start, &end, perms, sizeof(perms), &offset, &inode, path, sizeof(path)))
+                continue;
+            if(inode != out->inode)
+                continue;
+            if(target_offset < offset || target_offset >= offset + (end - start))
+                continue;
+            if(!strchr(perms, 'r'))
+                continue;
+            out->alias_addr = start + (target_offset - offset);
+            out->alias_start = start;
+            out->alias_end = end;
+            out->alias_offset = offset;
+            strncpy(out->alias_perms, perms, sizeof(out->alias_perms) - 1);
+            strncpy(out->alias_path, path, sizeof(out->alias_path) - 1);
+            break;
+        }
+    }
+    fclose(maps);
+    return found;
+}
+
+static const char* pageend_probe_class(int flags)
+{
+    if((flags & OPCODE_WRITE) && (flags & OPCODE_READ))
+        return "readwrite";
+    if(flags & OPCODE_WRITE)
+        return "write";
+    if(flags & OPCODE_READ)
+        return "read";
+    if(flags & OPCODE_STACK)
+        return "stack";
+    return "other";
+}
+
+static void pageend_probe_log_proof(uintptr_t rip, uintptr_t native_ip, int is32bits, uintptr_t next_page, size_t readable_len)
+{
+    if(!BOX64ENV(wine_pageend_probe_proof))
+        return;
+
+    pageend_probe_map_t map;
+    int found = pageend_probe_lookup_map(rip, &map);
+    uint8_t bytes[64] = {0};
+    uintptr_t alias_base = 0;
+    uintptr_t alias_rip = 0;
+    size_t got = 0;
+    if(found && map.alias_addr) {
+        alias_rip = map.alias_addr;
+        alias_base = alias_rip >= 32 ? alias_rip - 32 : alias_rip;
+        if(alias_base >= map.alias_start) {
+            size_t wanted = sizeof(bytes);
+            if(alias_base + wanted > map.alias_end)
+                wanted = map.alias_end - alias_base;
+            if(wanted) {
+                memcpy(bytes, (void*)alias_base, wanted);
+                got = wanted;
+            }
+        }
+    }
+
+    int decode_flags = 0;
+    if(alias_rip && alias_rip + 16 <= map.alias_end)
+        decode_flags = decode_opcode(alias_rip, is32bits);
+    printf_log(LOG_INFO,
+        "%04d|PAGEEND_PROBE_PROOF rip=%p native_ip=%p is32bits=%d next_page=%p readable_len=%zu raw=0x%x next_raw=0x%x map=%p-%p perms=%s off=0x%llx inode=%llu path=%s alias=%p alias_base=%p alias_map=%p-%p alias_perms=%s alias_off=0x%llx alias_path=%s bytes_len=%zu decode_flags=0x%x decode_class=%s crosses=1 bytes=%02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
+        GetTID(), (void*)rip, (void*)native_ip, is32bits, (void*)next_page, readable_len,
+        getProtection(rip), getProtection(next_page),
+        found?(void*)map.start:NULL, found?(void*)map.end:NULL, found?map.perms:"-",
+        found?map.offset:0, found?map.inode:0, found?map.path:"-",
+        (void*)map.alias_addr, (void*)alias_base, (void*)map.alias_start, (void*)map.alias_end,
+        map.alias_perms[0]?map.alias_perms:"-", map.alias_offset, map.alias_path[0]?map.alias_path:"-",
+        got, decode_flags, pageend_probe_class(decode_flags),
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+        bytes[16], bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22], bytes[23],
+        bytes[24], bytes[25], bytes[26], bytes[27], bytes[28], bytes[29], bytes[30], bytes[31],
+        bytes[32], bytes[33], bytes[34], bytes[35], bytes[36], bytes[37], bytes[38], bytes[39],
+        bytes[40], bytes[41], bytes[42], bytes[43], bytes[44], bytes[45], bytes[46], bytes[47],
+        bytes[48], bytes[49], bytes[50], bytes[51], bytes[52], bytes[53], bytes[54], bytes[55],
+        bytes[56], bytes[57], bytes[58], bytes[59], bytes[60], bytes[61], bytes[62], bytes[63]);
+}
 
 int decode_avx(uint8_t* addr, int idx, vex_t vex)
 {
@@ -384,5 +548,13 @@ int decode_opcode(uintptr_t rip, int is32bits)
 int write_opcode(uintptr_t rip, uintptr_t native_ip, int is32bits)
 {
     // TODO, on ARM64, RiSCV and LoongArch, it would be easier to analyse the opcode at the native IP instead, as opcode that write to memory are more limited in quantity
+    uintptr_t page_end = (rip + 0x1000) & ~0xfffUL;
+    if(rip < page_end && page_end < rip + 16 && !(getProtection_fast_effective(page_end) & PROT_READ)) {
+        pageend_probe_log_proof(rip, native_ip, is32bits, page_end, page_end - rip);
+        printf_log(LOG_INFO, "%04d|WRITE_OPCODE_SAFE_TRUNCATED rip=%p native_ip=%p is32bits=%d readable_len=%lu next_page=%p next_page_prot=0x%x decision=read_fault\n",
+            GetTID(), (void*)rip, (void*)native_ip, is32bits,
+            (unsigned long)(page_end - rip), (void*)page_end, getProtection(page_end));
+        return 0;
+    }
     return (decode_opcode(rip, is32bits)&OPCODE_WRITE)?1:0;
 }

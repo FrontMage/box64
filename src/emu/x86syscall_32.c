@@ -544,11 +544,9 @@ void EXPORT x86Syscall(x64emu_t *emu)
             }
             break;
         case 449:
-            #if defined(__NR_futex_waitv) && !defined(BAD_SIGNAL)
-            S_RAX = syscall(__NR_futex_waitv, R_EBX, R_ECX, R_EDX, R_ESI, R_EDI);
-            #else
+            /* Android/Y700 seccomp kills the process on futex_waitv probing.
+             * Report ENOSYS so Wine can fall back instead. */
             S_RAX = -ENOSYS;
-            #endif
             break;
         default:
             printf_log(LOG_INFO, "Warning: Unsupported Syscall 0x%02Xh (%d)\n", s, s);
@@ -778,12 +776,8 @@ uint32_t EXPORT my32_syscall(x64emu_t *emu, uint32_t s, ptr_t* b)
             //futex_waitv(struct futex_waitv *waiters, unsigned int nr_futexes, unsigned int flags, struct timespec *timeout, clockid_t clockid)
             //This syscall supports only 64bit sized timeout structs
             // the struct futex_waitv is also the same for 32bits and 64bits address space (with 64bits sized address)
-            #if defined(__NR_futex_waitv) && !defined(BAD_SIGNAL)
-            return syscall(__NR_futex_waitv, p(0), u32(4), u32(8), p(12), u32(16));
-            #else
             errno = ENOSYS;
             return -1;
-            #endif
         default:
             if((s>>6)<sizeof(warned)/sizeof(warned[0])) {
                 if(!(warned[s>>6]&(1<<(s&0x3f)))) {

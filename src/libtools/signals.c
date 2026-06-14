@@ -10,6 +10,8 @@
 #include <stdarg.h>
 #include <ucontext.h>
 #include <setjmp.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <sys/mman.h>
 #include <pthread.h>
 #ifndef ANDROID
@@ -77,6 +79,459 @@ static __thread JUMPBUFF signal_jmpbuf;
 #define SIG_JMPBUF &signal_jmpbuf
 #endif
 static __thread int signal_jmpbuf_active = 0;
+__thread uintptr_t box64_guest_fault_ip = 0;
+__thread uintptr_t box64_guest_interrupt_ip = 0;
+
+static int bridge_fault_get_resume(x64emu_t* emu, uintptr_t rip, uintptr_t rsp, uintptr_t* out_rip, uintptr_t* out_rsp)
+{
+    if(!emu || !rip || !rsp || !out_rip || !out_rsp)
+        return 0;
+    const char* bridge_name = getBridgeName((void*)rip);
+    if(!bridge_name)
+        return 0;
+    if(!(getProtection(rsp)&PROT_READ))
+        return 0;
+    uintptr_t ret = *(uintptr_t*)rsp;
+    if(!ret || getBridgeName((void*)ret))
+        return 0;
+    if(!(getProtection(ret)&PROT_READ))
+        return 0;
+    *out_rip = ret;
+    *out_rsp = rsp + sizeof(uintptr_t);
+    if(BOX64ENV(wine_exception_trace))
+        printf_log(LOG_INFO, "%04d|BRIDGE_FAULT_CONTEXT bridge_rip=%p bridge=%s guest_ret=%p rsp=%p->%p\n",
+            GetTID(), (void*)rip, bridge_name, (void*)*out_rip, (void*)rsp, (void*)*out_rsp);
+    return 1;
+}
+
+static __thread int wow_tmpmap_dump_count = 0;
+
+static int wow_tmpmap_addr_in_line(const char* line, uintptr_t addr)
+{
+    unsigned long long start = 0, end = 0;
+    if(sscanf(line, "%llx-%llx", &start, &end)!=2)
+        return 0;
+    return addr && addr>=start && addr<end;
+}
+
+static void wow_tmpmap_dump_page(FILE* meta, const char* dir, const char* tag, uintptr_t addr)
+{
+    if(!addr)
+        return;
+    uintptr_t page = addr & ~(uintptr_t)(box64_pagesize - 1);
+    uint32_t page_prot = getProtection(page);
+    if(!(page_prot&PROT_READ)) {
+        fprintf(meta, "dump_page tag=%s addr=%p page=%p prot=0x%x skipped=not_readable\n",
+            tag, (void*)addr, (void*)page, page_prot);
+        return;
+    }
+
+    char path[512];
+    snprintf(path, sizeof(path), "%s/%04d-%03d-%s-%p.bin", dir, GetTID(), wow_tmpmap_dump_count, tag, (void*)page);
+    int fd = open(path, O_CREAT|O_WRONLY|O_TRUNC, 0600);
+    if(fd==-1) {
+        fprintf(meta, "dump_page tag=%s addr=%p page=%p open_failed errno=%d/%s\n",
+            tag, (void*)addr, (void*)page, errno, strerror(errno));
+        return;
+    }
+
+    ssize_t wr = write(fd, (void*)page, box64_pagesize);
+    close(fd);
+    fprintf(meta, "dump_page tag=%s addr=%p page=%p prot=0x%x written=%zd file=%s\n",
+        tag, (void*)addr, (void*)page, page_prot, wr, path);
+}
+
+static int wow_tmpmap_parse_map_line(const char* line, uintptr_t* start, uintptr_t* end,
+                                     char* perms, size_t perms_sz, unsigned long long* offset,
+                                     unsigned long long* inode, char* path, size_t path_sz)
+{
+    unsigned long long s = 0, e = 0, o = 0, ino = 0;
+    char p[8] = {0};
+    char dev[32] = {0};
+    char name[512] = {0};
+    int n = sscanf(line, "%llx-%llx %7s %llx %31s %llu %511[^\n]", &s, &e, p, &o, dev, &ino, name);
+    if(n < 6)
+        return 0;
+    if(start) *start = (uintptr_t)s;
+    if(end) *end = (uintptr_t)e;
+    if(perms && perms_sz) {
+        strncpy(perms, p, perms_sz - 1);
+        perms[perms_sz - 1] = 0;
+    }
+    if(offset) *offset = o;
+    if(inode) *inode = ino;
+    if(path && path_sz) {
+        path[0] = 0;
+        if(n >= 7) {
+            strncpy(path, name, path_sz - 1);
+            path[path_sz - 1] = 0;
+        }
+    }
+    return 1;
+}
+
+static void wow_tmpmap_dump_alias_page(FILE* meta, const char* dir, const char* tag, uintptr_t addr)
+{
+    if(!addr)
+        return;
+
+    FILE* maps = fopen("/proc/self/maps", "r");
+    if(!maps)
+        return;
+
+    char line[1024];
+    uintptr_t src_start = 0, src_end = 0;
+    unsigned long long src_offset = 0, src_inode = 0;
+    char src_perms[8] = {0};
+    char src_path[512] = {0};
+    int found = 0;
+    while(fgets(line, sizeof(line), maps)) {
+        uintptr_t start = 0, end = 0;
+        unsigned long long offset = 0, inode = 0;
+        char perms[8] = {0};
+        char path[512] = {0};
+        if(!wow_tmpmap_parse_map_line(line, &start, &end, perms, sizeof(perms), &offset, &inode, path, sizeof(path)))
+            continue;
+        if(addr >= start && addr < end && strstr(path, "tmpmap")) {
+            src_start = start;
+            src_end = end;
+            src_offset = offset;
+            src_inode = inode;
+            strncpy(src_perms, perms, sizeof(src_perms) - 1);
+            strncpy(src_path, path, sizeof(src_path) - 1);
+            found = 1;
+            break;
+        }
+    }
+    rewind(maps);
+
+    if(!found) {
+        fclose(maps);
+        return;
+    }
+
+    unsigned long long target_offset = src_offset + (addr - src_start);
+    fprintf(meta, "alias_lookup tag=%s addr=%p src=%p-%p perms=%s offset=0x%llx inode=%llu target_offset=0x%llx path=%s\n",
+        tag, (void*)addr, (void*)src_start, (void*)src_end, src_perms, src_offset, src_inode,
+        target_offset, src_path);
+
+    while(fgets(line, sizeof(line), maps)) {
+        uintptr_t start = 0, end = 0;
+        unsigned long long offset = 0, inode = 0;
+        char perms[8] = {0};
+        char path[512] = {0};
+        if(!wow_tmpmap_parse_map_line(line, &start, &end, perms, sizeof(perms), &offset, &inode, path, sizeof(path)))
+            continue;
+        if(inode != src_inode || strcmp(path, src_path))
+            continue;
+        if(!strchr(perms, 'r'))
+            continue;
+        if(target_offset < offset || target_offset >= offset + (end - start))
+            continue;
+
+        uintptr_t alias = start + (target_offset - offset);
+        fprintf(meta, "alias_match tag=%s addr=%p alias=%p map=%p-%p perms=%s offset=0x%llx inode=%llu\n",
+            tag, (void*)addr, (void*)alias, (void*)start, (void*)end, perms, offset, inode);
+        wow_tmpmap_dump_page(meta, dir, tag, alias);
+        fclose(maps);
+        return;
+    }
+    fprintf(meta, "alias_match tag=%s addr=%p none\n", tag, (void*)addr);
+    fclose(maps);
+}
+
+static void wow_tmpmap_trace_signal(x64emu_t* emu, int sig, siginfo_t* info, void* pc, uintptr_t x64pc, uintptr_t rsp, uint32_t prot, void* cur_db, const char* stage)
+{
+    if(!BOX64ENV(wow_tmpmap_trace))
+        return;
+    if(wow_tmpmap_dump_count >= 256)
+        return;
+
+    const char* dir = BOX64ENV(wow_tmpmap_dir);
+    if(!dir || !dir[0])
+        dir = "/tmp/box64-wow-tmpmap";
+    mkdir(dir, 0700);
+
+    char meta_path[512];
+    snprintf(meta_path, sizeof(meta_path), "%s/%04d-%03d-%s.meta", dir, GetTID(), wow_tmpmap_dump_count, stage);
+    FILE* meta = fopen(meta_path, "w");
+    if(!meta)
+        return;
+
+    uintptr_t addr = info ? (uintptr_t)info->si_addr : 0;
+    fprintf(meta, "event=%d stage=%s sig=%d errno=0x%x code=0x%x pc=%p x64pc=%p addr=%p rsp=%p rip=%p emu_rsp=%p prot_addr=0x%x prot_x64pc=0x%x prot_pc=0x%x db=%p\n",
+        wow_tmpmap_dump_count, stage, sig, info?info->si_errno:0, info?info->si_code:0,
+        pc, (void*)x64pc, (void*)addr, (void*)rsp, (void*)R_RIP, (void*)R_RSP,
+        prot, getProtection(x64pc), getProtection((uintptr_t)pc), cur_db);
+    if(emu)
+        fprintf(meta, "regs rax=%p rbx=%p rcx=%p rdx=%p rsi=%p rdi=%p rbp=%p r8=%p r9=%p r10=%p r11=%p r12=%p r13=%p r14=%p r15=%p flags=0x%lx\n",
+            (void*)R_RAX, (void*)R_RBX, (void*)R_RCX, (void*)R_RDX, (void*)R_RSI, (void*)R_RDI,
+            (void*)R_RBP, (void*)R_R8, (void*)R_R9, (void*)R_R10, (void*)R_R11, (void*)R_R12,
+            (void*)R_R13, (void*)R_R14, (void*)R_R15, emu->eflags.x64);
+
+    FILE* maps = fopen("/proc/self/maps", "r");
+    if(maps) {
+        char line[1024];
+        fprintf(meta, "--- matching_maps ---\n");
+        while(fgets(line, sizeof(line), maps)) {
+            if(strstr(line, "tmpmap") || strstr(line, "ntdll") || strstr(line, "WowClassic") ||
+               wow_tmpmap_addr_in_line(line, x64pc) || wow_tmpmap_addr_in_line(line, addr) ||
+               wow_tmpmap_addr_in_line(line, (uintptr_t)pc))
+                fputs(line, meta);
+        }
+        fclose(maps);
+    }
+    FILE* smaps = fopen("/proc/self/smaps", "r");
+    if(smaps) {
+        char line[1024];
+        int keep = 0, extra = 0;
+        fprintf(meta, "--- matching_smaps ---\n");
+        while(fgets(line, sizeof(line), smaps)) {
+            if(strchr(line, '-') && strstr(line, " ")) {
+                keep = (strstr(line, "tmpmap") || wow_tmpmap_addr_in_line(line, x64pc) ||
+                        wow_tmpmap_addr_in_line(line, addr) || wow_tmpmap_addr_in_line(line, (uintptr_t)pc));
+                extra = keep ? 20 : 0;
+            }
+            if(keep || extra>0) {
+                fputs(line, meta);
+                if(extra>0) --extra;
+            }
+        }
+        fclose(smaps);
+    }
+
+    wow_tmpmap_dump_page(meta, dir, "x64pc", x64pc);
+    wow_tmpmap_dump_page(meta, dir, "addr", addr);
+    wow_tmpmap_dump_page(meta, dir, "pc", (uintptr_t)pc);
+    wow_tmpmap_dump_alias_page(meta, dir, "x64pc_alias", x64pc);
+    wow_tmpmap_dump_alias_page(meta, dir, "addr_alias", addr);
+    fclose(meta);
+
+    printf_log(LOG_INFO, "%04d|WOW_TMPMAP_TRACE event=%d stage=%s sig=%d pc=%p x64pc=%p addr=%p prot_addr=0x%x meta=%s\n",
+        GetTID(), wow_tmpmap_dump_count, stage, sig, pc, (void*)x64pc, (void*)addr, prot, meta_path);
+    ++wow_tmpmap_dump_count;
+}
+
+static int guest_data_fault_uses_fault_ip(x64emu_t* emu, int32_t sig, siginfo_t* info, void* pc, void* db)
+{
+    if(!box64_guest_fault_ip || !info || info->si_errno || db)
+        return 0;
+    if((sig!=X64_SIGSEGV) && (sig!=X64_SIGBUS))
+        return 0;
+    if(emu && getBridgeName((void*)R_RIP))
+        return 0;
+    if(pc && (uintptr_t)info->si_addr == (uintptr_t)pc)
+        return 0;
+    return 1;
+}
+
+static void trace_guest_fault_ip(x64emu_t* emu, const char* stage, int32_t sig, siginfo_t* info, void* pc, uintptr_t x64pc, void* db)
+{
+    if(!BOX64ENV(wine_exception_trace))
+        return;
+    uintptr_t fault_addr = info ? (uintptr_t)info->si_addr : 0;
+    if(!box64_guest_fault_ip)
+        return;
+    printf_log(LOG_INFO, "%04d|GUEST_FAULT_IP stage=%s sig=%d code=0x%x errno=0x%x pc=%p addr=%p R_RIP=%p fault_ip=%p x64pc=%p use=%d db=%p prot=0x%x\n",
+        GetTID(), stage, sig, info?info->si_code:0, info?info->si_errno:0, pc,
+        (void*)fault_addr, emu?(void*)R_RIP:NULL, (void*)box64_guest_fault_ip, (void*)x64pc,
+        guest_data_fault_uses_fault_ip(emu, sig, info, pc, db), db, fault_addr?getProtection(fault_addr):0);
+}
+
+typedef struct ntdll_probe_map_s {
+    uintptr_t start;
+    uintptr_t end;
+    unsigned long long offset;
+    unsigned long long inode;
+    char perms[8];
+    char path[512];
+    uintptr_t alias_addr;
+    uintptr_t alias_start;
+    uintptr_t alias_end;
+    unsigned long long alias_offset;
+    char alias_perms[8];
+    char alias_path[512];
+} ntdll_probe_map_t;
+
+static int ntdll_probe_hot_addr(uintptr_t addr)
+{
+    return addr >= 0x140000000ULL && addr < 0x145900000ULL;
+}
+
+static int ntdll_probe_interesting_path(const char* path)
+{
+    if(!path)
+        return 0;
+    return strstr(path, "tmpmap") || strstr(path, "ntdll.dll") || strstr(path, "crypt32.dll")
+        || strstr(path, "WowClassic.exe") || strstr(path, "wowclassic");
+}
+
+static int ntdll_probe_interesting_addr(uintptr_t addr)
+{
+    const char* filename = NULL;
+    uintptr_t start = 0;
+    if(ntdll_probe_hot_addr(addr))
+        return 1;
+    if(IsAddrFileMapped(addr, &filename, &start) && ntdll_probe_interesting_path(filename))
+        return 1;
+    return 0;
+}
+
+static const char* ntdll_probe_opcode_tag(const uint8_t* b, size_t n)
+{
+    if(!b || !n)
+        return "unreadable";
+    if(n >= 2 && b[0] == 0x0f && b[1] == 0x05)
+        return "syscall";
+    if(n >= 2 && b[0] == 0x0f && b[1] == 0x08)
+        return "invd";
+    if(n >= 2 && b[0] == 0x0f && b[1] == 0x09)
+        return "wbinvd";
+    if(n >= 2 && b[0] == 0xcd) {
+        if(b[1] == 0x2c)
+            return "int2c";
+        if(b[1] == 0x2d)
+            return "int2d";
+        if(b[1] == 0x29)
+            return "int29";
+        return "int";
+    }
+    if(b[0] == 0xcc)
+        return "int3";
+    if(b[0] == 0xc3 || b[0] == 0xcb)
+        return "ret";
+    if(b[0] == 0xe9 || b[0] == 0xeb || (n >= 2 && b[0] == 0xff && (b[1] & 0x38) == 0x20))
+        return "jmp";
+    if(n >= 8 && b[0] == 0x4c && b[1] == 0x8b && b[2] == 0xd1 && b[3] == 0xb8)
+        return "ntdll_syscall_thunk";
+    return "other";
+}
+
+static int ntdll_probe_lookup_map(uintptr_t addr, ntdll_probe_map_t* out)
+{
+    if(!addr || !out)
+        return 0;
+    memset(out, 0, sizeof(*out));
+    FILE* maps = fopen("/proc/self/maps", "r");
+    if(!maps)
+        return 0;
+
+    char line[1024];
+    int found = 0;
+    while(fgets(line, sizeof(line), maps)) {
+        uintptr_t start = 0, end = 0;
+        unsigned long long offset = 0, inode = 0;
+        char perms[8] = {0};
+        char path[512] = {0};
+        if(!wow_tmpmap_parse_map_line(line, &start, &end, perms, sizeof(perms), &offset, &inode, path, sizeof(path)))
+            continue;
+        if(addr < start || addr >= end)
+            continue;
+        out->start = start;
+        out->end = end;
+        out->offset = offset;
+        out->inode = inode;
+        strncpy(out->perms, perms, sizeof(out->perms) - 1);
+        strncpy(out->path, path, sizeof(out->path) - 1);
+        found = 1;
+        break;
+    }
+
+    if(found && out->inode) {
+        unsigned long long target_offset = out->offset + (addr - out->start);
+        rewind(maps);
+        while(fgets(line, sizeof(line), maps)) {
+            uintptr_t start = 0, end = 0;
+            unsigned long long offset = 0, inode = 0;
+            char perms[8] = {0};
+            char path[512] = {0};
+            if(!wow_tmpmap_parse_map_line(line, &start, &end, perms, sizeof(perms), &offset, &inode, path, sizeof(path)))
+                continue;
+            if(inode != out->inode)
+                continue;
+            if(target_offset < offset || target_offset >= offset + (end - start))
+                continue;
+            if(!strchr(perms, 'r'))
+                continue;
+            out->alias_addr = start + (target_offset - offset);
+            out->alias_start = start;
+            out->alias_end = end;
+            out->alias_offset = offset;
+            strncpy(out->alias_perms, perms, sizeof(out->alias_perms) - 1);
+            strncpy(out->alias_path, path, sizeof(out->alias_path) - 1);
+            break;
+        }
+    }
+    fclose(maps);
+    return found;
+}
+
+static void ntdll_probe_trace_addr(const char* stage, uintptr_t addr)
+{
+    if(!BOX64ENV(wine_ntdll_probe_trace) || !addr || !ntdll_probe_interesting_addr(addr))
+        return;
+
+    ntdll_probe_map_t map;
+    uint32_t raw = getProtection(addr);
+    uint32_t eff = raw & ~PROT_CUSTOM;
+    const char* fn = getAddrFunctionName(addr);
+    int found = ntdll_probe_lookup_map(addr, &map);
+    printf_log(LOG_INFO, "%04d|NTDLL_PROBE_MAP stage=%s addr=%p raw=0x%x effective=0x%x fn=%s map=%p-%p perms=%s off=0x%llx inode=%llu path=%s alias=%p alias_map=%p-%p alias_perms=%s alias_off=0x%llx alias_path=%s\n",
+        GetTID(), stage, (void*)addr, raw, eff, fn?fn:"-",
+        found?(void*)map.start:NULL, found?(void*)map.end:NULL, found?map.perms:"-",
+        found?map.offset:0, found?map.inode:0, found?map.path:"-",
+        (void*)map.alias_addr, (void*)map.alias_start, (void*)map.alias_end,
+        map.alias_perms[0]?map.alias_perms:"-", map.alias_offset, map.alias_path[0]?map.alias_path:"-");
+
+    uintptr_t read_addr = 0;
+    if(raw & PROT_READ)
+        read_addr = addr;
+    else if(map.alias_addr && (getProtection(map.alias_addr) & PROT_READ))
+        read_addr = map.alias_addr;
+    if(!read_addr)
+        return;
+
+    uint8_t bytes[16] = {0};
+    uintptr_t read_page_end = (read_addr + box64_pagesize) & ~(uintptr_t)(box64_pagesize - 1);
+    size_t readable_len = (read_addr < read_page_end) ? (read_page_end - read_addr) : 0;
+    if(readable_len > sizeof(bytes))
+        readable_len = sizeof(bytes);
+    if(readable_len)
+        memcpy(bytes, (void*)read_addr, readable_len);
+    const char* tag = ntdll_probe_opcode_tag(bytes, sizeof(bytes));
+    printf_log(LOG_INFO, "%04d|NTDLL_PROBE_BYTES stage=%s addr=%p read_addr=%p safe_len=%zu tag=%s bytes=%02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
+        GetTID(), stage, (void*)addr, (void*)read_addr, readable_len, tag,
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]);
+    if(readable_len < sizeof(bytes)) {
+        uintptr_t next_page = read_page_end;
+        uint32_t next_raw = getProtection(next_page);
+        printf_log(LOG_INFO, "%04d|NTDLL_PROBE_BYTES_TRUNCATED stage=%s addr=%p read_addr=%p safe_len=%zu next_page=%p next_raw=0x%x next_effective=0x%x\n",
+            GetTID(), stage, (void*)addr, (void*)read_addr, readable_len,
+            (void*)next_page, next_raw, next_raw & ~PROT_CUSTOM);
+        if(map.alias_addr && read_addr == map.alias_addr) {
+            uintptr_t alias_next = map.alias_addr + readable_len;
+            if(alias_next >= map.alias_start && alias_next < map.alias_end && (getProtection(alias_next) & PROT_READ)) {
+                uint8_t next_bytes[16] = {0};
+                uintptr_t alias_page_end = (alias_next + box64_pagesize) & ~(uintptr_t)(box64_pagesize - 1);
+                size_t next_len = alias_page_end > alias_next ? alias_page_end - alias_next : 0;
+                if(next_len > sizeof(next_bytes))
+                    next_len = sizeof(next_bytes);
+                if(next_len)
+                    memcpy(next_bytes, (void*)alias_next, next_len);
+                printf_log(LOG_INFO, "%04d|NTDLL_PROBE_ALIAS_NEXT_BYTES stage=%s addr=%p alias_next=%p safe_len=%zu bytes=%02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
+                    GetTID(), stage, (void*)addr, (void*)alias_next, next_len,
+                    next_bytes[0], next_bytes[1], next_bytes[2], next_bytes[3],
+                    next_bytes[4], next_bytes[5], next_bytes[6], next_bytes[7],
+                    next_bytes[8], next_bytes[9], next_bytes[10], next_bytes[11],
+                    next_bytes[12], next_bytes[13], next_bytes[14], next_bytes[15]);
+            }
+        }
+    }
+    if(strstr(map.path, "tmpmap") && strcmp(tag, "other") && strcmp(tag, "unreadable"))
+        printf_log(LOG_INFO, "%04d|NTDLL_PRIVATE_THUNK_PROBE stage=%s addr=%p tag=%s path=%s alias=%p alias_path=%s\n",
+            GetTID(), stage, (void*)addr, tag, map.path, (void*)map.alias_addr, map.alias_path);
+}
 
 uint64_t RunFunctionHandler(x64emu_t* emu, int* exit, int dynarec, x64_ucontext_t* sigcontext, uintptr_t fnc, int nargs, ...)
 {
@@ -380,8 +835,43 @@ int my_sigactionhandler_oldcode_64(x64emu_t* emu, int32_t sig, int simple, sigin
     // try to fill some sigcontext....
     frame -= sizeof(x64_ucontext_t);
     x64_ucontext_t   *sigcontext = (x64_ucontext_t*)frame;
+    uintptr_t guest_fault_ip = guest_data_fault_uses_fault_ip(emu, sig, info, pc, cur_db)?box64_guest_fault_ip:0;
+    trace_guest_fault_ip(emu, "oldcode_before_mctx", sig, info, pc, guest_fault_ip?guest_fault_ip:R_RIP, cur_db);
     // get general register
     emu2mctx(&sigcontext->uc_mcontext, emu);
+    if(BOX64ENV(wine_ntdll_probe_trace)) {
+        uintptr_t pre_override_rip = sigcontext->uc_mcontext.gregs[X64_RIP];
+        printf_log(LOG_INFO, "%04d|FAULT_RIP_TRACE stage=before_override sig=%d errno=0x%x code=0x%x host_pc=%p cur_db=%p R_RIP=%p emu_rip=%p fault_ip=%p chosen_fault_ip=%p fault_addr=%p\n",
+            GetTID(), sig, info?info->si_errno:0, info?info->si_code:0, pc, cur_db,
+            (void*)R_RIP, (void*)pre_override_rip, (void*)box64_guest_fault_ip,
+            (void*)guest_fault_ip, info?info->si_addr:NULL);
+    }
+    if(guest_fault_ip)
+        sigcontext->uc_mcontext.gregs[X64_RIP] = guest_fault_ip;
+    else {
+        uintptr_t bridge_rip = 0;
+        uintptr_t bridge_rsp = 0;
+        if(bridge_fault_get_resume(emu, sigcontext->uc_mcontext.gregs[X64_RIP],
+                sigcontext->uc_mcontext.gregs[X64_RSP], &bridge_rip, &bridge_rsp)) {
+            sigcontext->uc_mcontext.gregs[X64_RIP] = bridge_rip;
+            sigcontext->uc_mcontext.gregs[X64_RSP] = bridge_rsp;
+        }
+    }
+    if(BOX64ENV(wine_ntdll_probe_trace)) {
+        printf_log(LOG_INFO, "%04d|FAULT_RIP_TRACE stage=after_override sig=%d host_pc=%p cur_db=%p sig_rip=%p sig_rsp=%p fault_addr=%p\n",
+            GetTID(), sig, pc, cur_db,
+            (void*)sigcontext->uc_mcontext.gregs[X64_RIP],
+            (void*)sigcontext->uc_mcontext.gregs[X64_RSP], info?info->si_addr:NULL);
+    }
+    uintptr_t guest_interrupt_ip = (info && info->si_errno==0xdead)?box64_guest_interrupt_ip:0;
+    box64_guest_interrupt_ip = 0;
+    if(guest_interrupt_ip) {
+        sigcontext->uc_mcontext.gregs[X64_RIP] = guest_interrupt_ip;
+        if(BOX64ENV(wine_exception_trace))
+            printf_log(LOG_INFO, "%04d|WINE_INT context int=0x%x rip=%p current_rip=%p\n",
+                GetTID(), info->si_code, (void*)guest_interrupt_ip, (void*)R_RIP);
+    }
+    trace_guest_fault_ip(emu, "oldcode_after_mctx", sig, info, pc, sigcontext->uc_mcontext.gregs[X64_RIP], cur_db);
     CLEAR_FLAG(F_TF);   // now clear TF flags inside the signal handler
     // get FloatPoint status
     sigcontext->uc_mcontext.fpregs = xstate;//(struct x64_libc_fpstate*)&sigcontext->xstate;
@@ -420,13 +910,14 @@ int my_sigactionhandler_oldcode_64(x64emu_t* emu, int32_t sig, int simple, sigin
     TRAP_x86_CACHEFLT   = 19   // SIMD exception (via SIGFPE) if CPU is SSE capable otherwise Cache flush exception (via SIGSEV)
     */
     uint32_t prot = getProtection((uintptr_t)info->si_addr);
+    uint32_t effective_prot = prot & ~PROT_CUSTOM;
     uint32_t mmapped = memExist((uintptr_t)info->si_addr);
     uint32_t sysmapped = (info->si_addr<(void*)box64_pagesize)?1:mmapped;
     uint32_t real_prot = 0;
     int skip = 1;   // in case sigjump is used to restore exectuion, 1 will switch to interpreter, 3 will switch to dynarec
-    if(prot&PROT_READ) real_prot|=PROT_READ;
-    if(prot&PROT_WRITE) real_prot|=PROT_WRITE;
-    if(prot&PROT_EXEC) real_prot|=PROT_WRITE;
+    if(effective_prot&PROT_READ) real_prot|=PROT_READ;
+    if(effective_prot&PROT_WRITE) real_prot|=PROT_WRITE;
+    if(effective_prot&PROT_EXEC) real_prot|=PROT_EXEC;
     if(prot&PROT_DYNAREC) real_prot|=PROT_WRITE;
     sigcontext->uc_mcontext.gregs[X64_ERR] = 0;
     sigcontext->uc_mcontext.gregs[X64_TRAPNO] = 0;
@@ -519,6 +1010,11 @@ int my_sigactionhandler_oldcode_64(x64emu_t* emu, int32_t sig, int simple, sigin
     }
     //TODO: SIGABRT generate what?
     printf_log((sig==10)?LOG_DEBUG:log_minimum, "Signal %d: si_addr=%p, TRAPNO=%d, ERR=%d, RIP=%p, prot=%x, mmapped:%d\n", sig, (void*)info2->si_addr, sigcontext->uc_mcontext.gregs[X64_TRAPNO], sigcontext->uc_mcontext.gregs[X64_ERR],sigcontext->uc_mcontext.gregs[X64_RIP], prot, mmapped);
+    if(BOX64ENV(wine_ntdll_probe_trace)) {
+        ntdll_probe_trace_addr("before_handler_rip", sigcontext->uc_mcontext.gregs[X64_RIP]);
+        ntdll_probe_trace_addr("before_handler_fault", (uintptr_t)info2->si_addr);
+    }
+    wow_tmpmap_trace_signal(emu, sig, info2, pc, sigcontext->uc_mcontext.gregs[X64_RIP], frame, prot, cur_db, "before_handler");
     #ifdef DYNAREC
     if(sig==3)
         SerializeAllMapping();  // Signal Interupt: it's a good time to serialize the mappings if needed
@@ -563,7 +1059,54 @@ int my_sigactionhandler_oldcode_64(x64emu_t* emu, int32_t sig, int simple, sigin
     GO(RBP);
     #undef GO
 
-    if(memcmp(sigcontext, &sigcontext_copy, sizeof(x64_ucontext_t))) {
+    int context_changed = memcmp(sigcontext, &sigcontext_copy, sizeof(x64_ucontext_t));
+    if((info->si_errno==0xdead) && BOX64ENV(wine_exception_trace)) {
+        uint8_t int_n = info->si_code;
+        printf_log(LOG_INFO, "%04d|WINE_INT after_handler int=0x%x changed=%d ret=%d exits=%d old_rip=%p new_rip=%p old_rsp=%p new_rsp=%p old_eflags=0x%lx new_eflags=0x%lx skip=%d dynarec=%d db=%p jmpbuf=%p\n",
+            GetTID(), int_n, context_changed?1:0, ret, exits,
+            (void*)sigcontext_copy.uc_mcontext.gregs[X64_RIP],
+            (void*)sigcontext->uc_mcontext.gregs[X64_RIP],
+            (void*)sigcontext_copy.uc_mcontext.gregs[X64_RSP],
+            (void*)sigcontext->uc_mcontext.gregs[X64_RSP],
+            sigcontext_copy.uc_mcontext.gregs[X64_EFL],
+            sigcontext->uc_mcontext.gregs[X64_EFL],
+            skip, dynarec, db, emu->jmpbuf);
+    }
+
+    if(context_changed) {
+        uintptr_t fault_addr = info2 ? (uintptr_t)info2->si_addr : 0;
+        if(BOX64ENV(wine_ntdll_probe_trace)) {
+            printf_log(LOG_INFO, "%04d|NTDLL_PROBE_CONTEXT changed=1 sig=%d errno=0x%x code=0x%x trapno=0x%llx err=0x%llx old_rip=%p new_rip=%p old_rsp=%p new_rsp=%p old_eflags=0x%llx new_eflags=0x%llx ret=%d exits=%d skip=%d dynarec=%d db=%p jmpbuf=%p fault=%p pc=%p\n",
+                GetTID(), sig, info?info->si_errno:0, info?info->si_code:0,
+                (unsigned long long)sigcontext->uc_mcontext.gregs[X64_TRAPNO],
+                (unsigned long long)sigcontext->uc_mcontext.gregs[X64_ERR],
+                (void*)sigcontext_copy.uc_mcontext.gregs[X64_RIP],
+                (void*)sigcontext->uc_mcontext.gregs[X64_RIP],
+                (void*)sigcontext_copy.uc_mcontext.gregs[X64_RSP],
+                (void*)sigcontext->uc_mcontext.gregs[X64_RSP],
+                (unsigned long long)sigcontext_copy.uc_mcontext.gregs[X64_EFL],
+                (unsigned long long)sigcontext->uc_mcontext.gregs[X64_EFL],
+                ret, exits, skip, dynarec, db, emu->jmpbuf, (void*)fault_addr, pc);
+            ntdll_probe_trace_addr("after_handler_old_rip", sigcontext_copy.uc_mcontext.gregs[X64_RIP]);
+            ntdll_probe_trace_addr("after_handler_new_rip", sigcontext->uc_mcontext.gregs[X64_RIP]);
+            ntdll_probe_trace_addr("after_handler_fault", fault_addr);
+        }
+        if((sig==X64_SIGSEGV) && fault_addr && (info->si_code == SEGV_ACCERR) &&
+           ((info->si_errno == 0xecec) || ((prot & ~PROT_CUSTOM) == 0 && (prot & PROT_NEVERCLEAN)))) {
+            uint32_t before_raw = prot;
+            uint32_t before_eff = before_raw & ~PROT_CUSTOM;
+            int refreshed = refreshProtectionFromMap(fault_addr);
+            uint32_t after_raw = getProtection(fault_addr);
+            uint32_t after_eff = after_raw & ~PROT_CUSTOM;
+            printf_log(LOG_INFO, "%04d|Signal consumed synthetic/prot fault: addr=%p old_rip=%p new_rip=%p old_rsp=%p new_rsp=%p raw=0x%x->0x%x effective=0x%x->0x%x refreshed=%d errno=0x%x code=0x%x\n",
+                GetTID(), (void*)fault_addr, (void*)sigcontext_copy.uc_mcontext.gregs[X64_RIP],
+                (void*)sigcontext->uc_mcontext.gregs[X64_RIP],
+                (void*)sigcontext_copy.uc_mcontext.gregs[X64_RSP],
+                (void*)sigcontext->uc_mcontext.gregs[X64_RSP],
+                before_raw, after_raw, before_eff, after_eff, refreshed, info->si_errno, info->si_code);
+            prot = after_raw;
+        }
+        wow_tmpmap_trace_signal(emu, sig, info2, pc, sigcontext->uc_mcontext.gregs[X64_RIP], sigcontext->uc_mcontext.gregs[X64_RSP], prot, cur_db, "after_handler_changed");
         #if defined(DYNAREC)
         if(db) {
             // if signal was inside a dynablock, just mirror all the new regs in the right place to simple run native_next
@@ -577,6 +1120,11 @@ int my_sigactionhandler_oldcode_64(x64emu_t* emu, int32_t sig, int simple, sigin
             if((skip==1) && (emu->ip.q[0]!=sigcontext->uc_mcontext.gregs[X64_RIP]))
                 skip = 3;   // if it jumps elsewhere, it can resume with dynarec...
             mctx2emu(emu, &sigcontext->uc_mcontext);
+            if(BOX64ENV(wine_ntdll_probe_trace)) {
+                printf_log(LOG_INFO, "%04d|NTDLL_PROBE_RESUME mode=siglongjmp skip=%d rip=%p rsp=%p eflags=0x%lx fault=%p db=%p\n",
+                    GetTID(), skip, (void*)R_RIP, (void*)R_RSP, emu->eflags.x64, (void*)fault_addr, cur_db);
+                ntdll_probe_trace_addr("resume_rip", R_RIP);
+            }
             printf_log((sig==10)?LOG_DEBUG:log_minimum, "Context has been changed in Sigactionhanlder, doing siglongjmp to resume emu at %p, RSP=%p (resume with %s)\n", (void*)R_RIP, (void*)R_RSP, (skip==3)?"Dynarec":"Interp");
             if(old_code)
                 *old_code = -1;    // re-init the value to allow another segfault at the same place
@@ -599,6 +1147,20 @@ int my_sigactionhandler_oldcode_64(x64emu_t* emu, int32_t sig, int simple, sigin
             #endif
         }
         printf_log(LOG_INFO, "Warning, context has been changed in Sigactionhanlder%s\n", (sigcontext->uc_mcontext.gregs[X64_RIP]!=sigcontext_copy.uc_mcontext.gregs[X64_RIP])?" (EIP changed)":"");
+    } else {
+        if(BOX64ENV(wine_ntdll_probe_trace)) {
+            printf_log(LOG_INFO, "%04d|NTDLL_PROBE_CONTEXT changed=0 sig=%d errno=0x%x code=0x%x trapno=0x%llx err=0x%llx rip=%p rsp=%p eflags=0x%llx ret=%d exits=%d skip=%d dynarec=%d db=%p fault=%p pc=%p\n",
+                GetTID(), sig, info?info->si_errno:0, info?info->si_code:0,
+                (unsigned long long)sigcontext->uc_mcontext.gregs[X64_TRAPNO],
+                (unsigned long long)sigcontext->uc_mcontext.gregs[X64_ERR],
+                (void*)sigcontext->uc_mcontext.gregs[X64_RIP],
+                (void*)sigcontext->uc_mcontext.gregs[X64_RSP],
+                (unsigned long long)sigcontext->uc_mcontext.gregs[X64_EFL],
+                ret, exits, skip, dynarec, db, info2?info2->si_addr:NULL, pc);
+            ntdll_probe_trace_addr("after_handler_unchanged_rip", sigcontext->uc_mcontext.gregs[X64_RIP]);
+            ntdll_probe_trace_addr("after_handler_unchanged_fault", info2?(uintptr_t)info2->si_addr:0);
+        }
+        wow_tmpmap_trace_signal(emu, sig, info2, pc, sigcontext->uc_mcontext.gregs[X64_RIP], sigcontext->uc_mcontext.gregs[X64_RSP], prot, cur_db, "after_handler_unchanged");
     }
     // restore regs...
     #define GO(R)   R_##R=sigcontext->uc_mcontext.gregs[X64_##R]
@@ -1105,6 +1667,18 @@ dynarec_log(/*LOG_DEBUG*/LOG_INFO, "%04d|Repeated SIGSEGV with Access error on %
 #endif //DYNAREC
     if(!db && (sig==X64_SIGSEGV) && ((uintptr_t)addr==(x64pc-1)))
         x64pc--;
+    trace_guest_fault_ip(emu, "box64_before_override", sig, info, pc, x64pc, db);
+    if(!db && guest_data_fault_uses_fault_ip(emu, sig, info, pc, db))
+        x64pc = box64_guest_fault_ip;
+    else if(!db) {
+        uintptr_t bridge_rip = 0;
+        uintptr_t bridge_rsp = 0;
+        if(bridge_fault_get_resume(emu, x64pc, (uintptr_t)rsp, &bridge_rip, &bridge_rsp)) {
+            x64pc = bridge_rip;
+            rsp = (void*)bridge_rsp;
+        }
+    }
+    trace_guest_fault_ip(emu, "box64_after_override", sig, info, pc, x64pc, db);
     if((sig==X64_SIGSEGV) && (info->si_code == SEGV_ACCERR) && ((prot&~PROT_CUSTOM)==(PROT_READ|PROT_WRITE) || (prot&~PROT_CUSTOM)==(PROT_READ|PROT_WRITE|PROT_EXEC))) {
         static uintptr_t old_addr = 0;
         #ifdef DYNAREC
@@ -1309,11 +1883,15 @@ dynarec_log(/*LOG_DEBUG*/LOG_INFO, "%04d|Repeated SIGSEGV with Access error on %
                 printf_log_prefix(0, log_minimum, "(%s)\n", DecodeX64Trace(dec, x64pc, 1));
             else
                 printf_log_prefix(0, log_minimum, "(%02X %02X %02X %02X %02X)\n", ((uint8_t*)x64pc)[0], ((uint8_t*)x64pc)[1], ((uint8_t*)x64pc)[2], ((uint8_t*)x64pc)[3], ((uint8_t*)x64pc)[4]);
-        } else if(sig==X64_SIGBUS || (sig==X64_SIGSEGV && (x64pc!=(uintptr_t)addr) && (pc!=addr) && (getProtection_fast(x64pc)&PROT_READ) && (getProtection_fast((uintptr_t)pc)&PROT_READ))) {
-            if (dec)
+        } else if(sig==X64_SIGBUS || (sig==X64_SIGSEGV && (x64pc!=(uintptr_t)addr) && (pc!=addr) && (getProtection_fast_effective(x64pc)&PROT_READ) && (getProtection_fast_effective((uintptr_t)pc)&PROT_READ))) {
+            uintptr_t fault_addr = (uintptr_t)addr;
+            int guest_decode_crosses_fault = (sig==X64_SIGSEGV) && fault_addr && (fault_addr>x64pc) && (fault_addr<(x64pc+16)) && !(getProtection_fast_effective(fault_addr)&PROT_READ);
+            if (dec && !guest_decode_crosses_fault)
                 printf_log_prefix(0, log_minimum, " %sopcode=%s; native opcode=%08x\n", (emu->segs[_CS] == 0x23) ? "x86" : "x64", DecodeX64Trace(dec, x64pc, 1), *(uint32_t*)pc);
-            else
+            else if (!guest_decode_crosses_fault)
                 printf_log_prefix(0, log_minimum, " %sopcode=%02X %02X %02X %02X %02X %02X %02X %02X (opcode=%08x)\n", (emu->segs[_CS] == 0x23) ? "x86" : "x64", ((uint8_t*)x64pc)[0], ((uint8_t*)x64pc)[1], ((uint8_t*)x64pc)[2], ((uint8_t*)x64pc)[3], ((uint8_t*)x64pc)[4], ((uint8_t*)x64pc)[5], ((uint8_t*)x64pc)[6], ((uint8_t*)x64pc)[7], *(uint32_t*)pc);
+            else
+                printf_log_prefix(0, log_minimum, " %sopcode decode skipped: fault crosses unreadable page at %p; native opcode=%08x\n", (emu->segs[_CS] == 0x23) ? "x86" : "x64", (void*)fault_addr, *(uint32_t*)pc);
         } else {
             printf_log_prefix(0, log_minimum, "\n");
         }
@@ -1346,6 +1924,14 @@ void my_sigactionhandler(int32_t sig, siginfo_t* info, void * ucntx)
     uintptr_t x64pc = R_RIP;
     if(db)
         x64pc = getX64Address(db, (uintptr_t)pc);
+    if(!db && guest_data_fault_uses_fault_ip(emu, sig, info, pc, db))
+        x64pc = box64_guest_fault_ip;
+    else if(!db) {
+        uintptr_t bridge_rip = 0;
+        uintptr_t bridge_rsp = 0;
+        if(bridge_fault_get_resume(emu, x64pc, R_RSP, &bridge_rip, &bridge_rsp))
+            x64pc = bridge_rip;
+    }
     #ifdef DYNAREC
     if(db && !x64pc) {
         printf_log(LOG_INFO, "Warning, ingnoring incoherent dynablock found for address %p (opcode=%x). db=%p(x64_addr=%p-%p, block:%p-%p)\n", pc, *(uint32_t*)pc, db, (void*)db->x64_addr, (void*)db->x64_addr+db->x64_size, db->actual_block, db->actual_block+db->size);

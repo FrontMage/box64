@@ -111,6 +111,7 @@ uintptr_t getJumpAddress64(uintptr_t addr);
 #define PROT_WAIT       0xFF
 
 void updateProtection(uintptr_t addr, size_t size, uint32_t prot);
+void box64_wine_vprot_update(void* addr, size_t size, uint32_t win_prot, uint32_t unix_prot, uint32_t reason);
 void setProtection(uintptr_t addr, size_t size, uint32_t prot);
 void setProtection_mmap(uintptr_t addr, size_t size, uint32_t prot);
 void setProtection_box(uintptr_t addr, size_t size, uint32_t prot);
@@ -118,8 +119,11 @@ void setProtection_stack(uintptr_t addr, size_t size, uint32_t prot);
 void setProtection_elf(uintptr_t addr, size_t size, uint32_t prot);
 void freeProtection(uintptr_t addr, size_t size);
 void refreshProtection(uintptr_t addr);
+int refreshProtectionFromMap(uintptr_t addr);
 uint32_t getProtection(uintptr_t addr);
 uint32_t getProtection_fast(uintptr_t addr);
+uint32_t getProtection_effective(uintptr_t addr);
+uint32_t getProtection_fast_effective(uintptr_t addr);
 int getMmapped(uintptr_t addr);
 int memExist(uintptr_t addr);
 void loadProtectionFromMap(void);

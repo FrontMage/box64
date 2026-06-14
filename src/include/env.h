@@ -44,6 +44,11 @@ extern char* ftrace_name;
     STRING(BOX64_ARGS, args, 0)                                               \
     STRING(BOX64_BASH, bash, 0)                                               \
     STRING(BOX64_PYTHON3, python3, 0)                                         \
+    STRING(BOX64_WOW_TMPMAP_DIR, wow_tmpmap_dir, 0)                           \
+    BOOLEAN(BOX64_WOW_TMPMAP_TRACE, wow_tmpmap_trace, 0, 0)                   \
+    BOOLEAN(BOX64_WINE_EXCEPTION_TRACE, wine_exception_trace, 0, 0)            \
+    BOOLEAN(BOX64_WINE_NTDLL_PROBE_TRACE, wine_ntdll_probe_trace, 0, 0)        \
+    BOOLEAN(BOX64_WINE_PAGEEND_PROBE_PROOF, wine_pageend_probe_proof, 0, 0)    \
     INTEGER(BOX64_CPUTYPE, cputype, 0, 0, 1, 1)                               \
     BOOLEAN(BOX64_CRASHHANDLER, dummy_crashhandler, 1, 0)                     \
     BOOLEAN(BOX64_DLSYM_ERROR, dlsym_error, 0, 0)                             \
@@ -66,6 +71,8 @@ extern char* ftrace_name;
     INTEGER(BOX64_DYNAREC_LOG, dynarec_log, 0, 0, 3, 1)                       \
     INTEGER(BOX64_DYNAREC_MISSING, dynarec_missing, 0, 0, 2, 1)               \
     BOOLEAN(BOX64_DYNAREC_NATIVEFLAGS, dynarec_nativeflags, 1, 1)             \
+    BOOLEAN(BOX64_DYNAREC_NATIVE_CALL_TRACE, dynarec_native_call_trace, 0, 0)  \
+    BOOLEAN(BOX64_DYNAREC_NO_SIMPLEWRAPPER, dynarec_no_simplewrapper, 0, 0)    \
     STRING(BOX64_DYNAREC_NOHOSTEXT, dynarec_nohostext, 0)                     \
     INTEGER(BOX64_DYNAREC_PAUSE, dynarec_pause, 0, 0, 3, 1)                   \
     BOOLEAN(BOX64_DYNAREC_PERFMAP, dynarec_perf_map, 0, 0)                    \

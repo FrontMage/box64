@@ -19,6 +19,7 @@
 #include "x64tls.h"
 #include "elfloader.h"
 #include "elfs/elfloader_private.h"
+#include "custommem.h"
 
 typedef struct dllib_s {
     library_t*  lib;
@@ -355,6 +356,12 @@ void* my_dlsym_internal(x64emu_t* emu, void *handle, void *symbol, int version, 
     if(handle==NULL) {
         // special case, look globably
         if(GetGlobalSymbolStartEnd(my_context->maplib, rsymbol, &start, &end, NULL, version, vername, 0, NULL)) {
+            printf_dlsym_prefix(0, LOG_NEVER, "%p\n", (void*)start);
+            pthread_mutex_unlock(&mutex);
+            return (void*)start;
+        }
+        if(!strcmp(rsymbol, "box64_wine_vprot_update")) {
+            start = AddCheckBridge(my_context->system, vFpLiii, box64_wine_vprot_update, 0, rsymbol);
             printf_dlsym_prefix(0, LOG_NEVER, "%p\n", (void*)start);
             pthread_mutex_unlock(&mutex);
             return (void*)start;

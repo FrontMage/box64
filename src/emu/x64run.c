@@ -22,6 +22,9 @@
 #include "alternate.h"
 #include "emit_signals.h"
 #include "mysignal.h"
+#include "custommem.h"
+#include "bridge.h"
+#include "elfloader.h"
 #ifdef DYNAREC
 #include "../dynarec/native_lock.h"
 #endif
@@ -30,6 +33,39 @@
 #endif
 
 #include "modrm.h"
+
+extern __thread uintptr_t box64_guest_fault_ip;
+
+static void trace_null_run_context(x64emu_t* emu, uintptr_t addr)
+{
+    static __thread uint32_t null_run_count = 0;
+    uint32_t count = ++null_run_count;
+    if(count > 8 && (count & 0x3ff))
+        return;
+
+    uintptr_t ret0 = 0;
+    uintptr_t ret1 = 0;
+    uintptr_t rsp = R_RSP;
+    uint32_t rsp_prot = getProtection(rsp);
+    if(rsp_prot & PROT_READ) {
+        ret0 = *(uintptr_t*)rsp;
+        if(getProtection(rsp + sizeof(uintptr_t)) & PROT_READ)
+            ret1 = *(uintptr_t*)(rsp + sizeof(uintptr_t));
+    }
+    uint32_t ret0_prot = ret0 ? getProtection(ret0) : 0;
+    uint32_t ret1_prot = ret1 ? getProtection(ret1) : 0;
+    const char* ret0_bridge = ret0 ? getBridgeName((void*)ret0) : NULL;
+    const char* ret1_bridge = ret1 ? getBridgeName((void*)ret1) : NULL;
+    printf_log(LOG_INFO, "%04d|NULL_RUN_CONTEXT count=%u rip=%p old_ip=%p rsp=%p rsp_prot=0x%x ret0=%p ret0_prot=0x%x ret0_bridge=%s ret0_name=%s ret1=%p ret1_prot=0x%x ret1_bridge=%s ret1_name=%s fault_ip=%p rax=%p rbx=%p rcx=%p rdx=%p rsi=%p rdi=%p rbp=%p r8=%p r9=%p r10=%p r11=%p r12=%p r13=%p r14=%p r15=%p eflags=0x%lx quit=%d\n",
+        GetTID(), count, (void*)addr, (void*)emu->old_ip,
+        (void*)rsp, rsp_prot, (void*)ret0, ret0_prot, ret0_bridge?ret0_bridge:"-",
+        ret0?getAddrFunctionName(ret0):"-", (void*)ret1, ret1_prot,
+        ret1_bridge?ret1_bridge:"-", ret1?getAddrFunctionName(ret1):"-",
+        (void*)box64_guest_fault_ip, (void*)R_RAX, (void*)R_RBX, (void*)R_RCX,
+        (void*)R_RDX, (void*)R_RSI, (void*)R_RDI, (void*)R_RBP, (void*)R_R8,
+        (void*)R_R9, (void*)R_R10, (void*)R_R11, (void*)R_R12, (void*)R_R13,
+        (void*)R_R14, (void*)R_R15, emu->eflags.x64, emu->quit);
+}
 
 #ifdef TEST_INTERPRETER
 int RunTest(x64test_t *test)
@@ -62,7 +98,7 @@ int Run(x64emu_t *emu, int step)
         return 0;
     if(addr==0) {
         // Some programs, like VB6 VARA.exe, need to trigger that segfault to actually run... (ticket #830 in box86)
-        printf_log(LOG_INFO, "%04d|Ask to run at NULL, will segfault\n", GetTID());
+        trace_null_run_context(emu, addr);
     }
     //ref opcode: http://ref.x64asm.net/geek32.html#xA1
     printf_log(LOG_DEBUG, "Run X86 (%p), RIP=%p, Stack=%p is32bits=%d\n", emu, (void*)addr, (void*)R_RSP, is32bits);
@@ -83,7 +119,9 @@ x64emurun:
             || ((addr >= trace_start) && (addr < trace_end))) )
                 PrintTrace(emu, addr, 0);
 #endif
-        emu->old_ip = addr;
+        uintptr_t op_start = addr;
+        emu->old_ip = op_start;
+        box64_guest_fault_ip = op_start;
 
         #ifndef TEST_INTERPRETER
         // check the TRACE flag before going to next
@@ -1687,14 +1725,14 @@ x64emurun:
             if(box64_wine && tmp8u==0x2D) {
                 // lets ignore the INT 2D
                 printf_log(LOG_DEBUG, "INT 2D called\n");
-                EmitInterruption(emu, 0x2d, (void*)R_RIP);
+                EmitWineIntAt(emu, 0x2d, (void*)R_RIP, op_start);
             } else if(box64_wine && tmp8u==0x2c) {
                 printf_log(LOG_DEBUG, "INT 2c called\n");
-                EmitInterruption(emu, 0x2c, (void*)R_RIP);
+                EmitWineIntAt(emu, 0x2c, (void*)R_RIP, op_start);
             } else if(box64_wine && tmp8u==0x29) {
                 // INT 29 is __fastfail
                 printf_log(LOG_DEBUG, "INT 29 called => __fastfail(0x%x)\n", R_ECX);
-                EmitInterruption(emu, 0x29, (void*)R_RIP);
+                EmitWineIntAt(emu, 0x29, (void*)R_RIP, op_start);
             } else if (tmp8u==0x80) {
                 R_RIP = addr;
                 if(tf) emu->flags.no_tf = 1;
@@ -2503,11 +2541,13 @@ x64emurun:
             unimp = 1;
             goto fini;
         }
+        box64_guest_fault_ip = 0;
         R_RIP = addr;
     }
 
 
 fini:
+    box64_guest_fault_ip = 0;
 #ifndef TEST_INTERPRETER
     // check the TRACE flag before going to out, in case it's a step by step scenario
     if(!emu->quit && !emu->fork && ACCESS_FLAG(F_TF)) {
