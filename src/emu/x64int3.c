@@ -468,7 +468,7 @@ void x64Int3(x64emu_t* emu, uintptr_t* addr)
     }
     if(!BOX64ENV(ignoreint3) && my_context->signals[X64_SIGTRAP]) {
         R_RIP = *addr;  // update RIP
-        EmitSignal(emu, X64_SIGTRAP, NULL, 3);
+        EmitTrapAt(emu, "interp-cc", *addr - 1, *addr, 3);
     } else {
         printf_log(LOG_DEBUG, "%04d|Warning, ignoring unsupported Int 3 call @%p\n", GetTID(), (void*)R_RIP);
         R_RIP = *addr;

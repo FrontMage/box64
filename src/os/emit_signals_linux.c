@@ -409,6 +409,46 @@ void EmitSignal(x64emu_t* emu, int sig, void* addr, int code)
     my_sigactionhandler_oldcode(emu, sig, 0, &info, NULL, NULL, NULL, R_RIP);
 }
 
+extern __thread uintptr_t box64_guest_trap_opcode_start;
+extern __thread uintptr_t box64_guest_trap_next_ip;
+extern __thread const char* box64_guest_trap_source;
+extern __thread uintptr_t box64_guest_trap_context_ip;
+
+void EmitTrapAt(x64emu_t* emu, const char* source, uintptr_t opcode_start, uintptr_t next_ip, int code)
+{
+    uintptr_t old_opcode_start = box64_guest_trap_opcode_start;
+    uintptr_t old_next_ip = box64_guest_trap_next_ip;
+    uintptr_t old_context_ip = box64_guest_trap_context_ip;
+    const char* old_source = box64_guest_trap_source;
+    box64_guest_trap_opcode_start = opcode_start;
+    box64_guest_trap_next_ip = next_ip;
+    box64_guest_trap_source = source;
+    if(code == 3) {
+        /* Match Wine/native x86 breakpoint fixup expectations:
+         *  - CC reaches Wine with RIP on the byte after the opcode, Wine then backs up by 1.
+         *  - CD 03 reaches Wine with RIP on the second byte, Wine then backs up by 1 to the opcode start.
+         */
+        if(next_ip == opcode_start + 1)
+            box64_guest_trap_context_ip = next_ip;
+        else if(next_ip == opcode_start + 2)
+            box64_guest_trap_context_ip = opcode_start + 1;
+        else
+            box64_guest_trap_context_ip = next_ip;
+    } else
+        box64_guest_trap_context_ip = next_ip;
+    if(BOX64ENV(wine_trap_rip_trace))
+        printf_log(LOG_INFO, "%04d|TRAP_RIP_EMIT source=%s rip_before_emit=%p opcode_start=%p next_ip=%p context_ip=%p code=0x%x\n",
+            GetTID(), source?source:"?", (void*)R_RIP, (void*)opcode_start, (void*)next_ip, (void*)box64_guest_trap_context_ip, code);
+    EmitSignal(emu, X64_SIGTRAP, NULL, code);
+    if(BOX64ENV(wine_trap_rip_trace))
+        printf_log(LOG_INFO, "%04d|TRAP_RIP_RETURN source=%s opcode_start=%p next_ip=%p context_ip=%p new_rip=%p new_rsp=%p\n",
+            GetTID(), source?source:"?", (void*)opcode_start, (void*)next_ip, (void*)box64_guest_trap_context_ip, (void*)R_RIP, (void*)R_RSP);
+    box64_guest_trap_opcode_start = old_opcode_start;
+    box64_guest_trap_next_ip = old_next_ip;
+    box64_guest_trap_context_ip = old_context_ip;
+    box64_guest_trap_source = old_source;
+}
+
 void CheckExec(x64emu_t* emu, uintptr_t addr)
 {
     if (box64_pagesize != 4096)

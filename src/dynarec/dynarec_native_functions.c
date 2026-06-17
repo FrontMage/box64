@@ -280,7 +280,17 @@ void native_wineint(x64emu_t* emu, int num)
 #endif
 void native_int3(x64emu_t* emu)
 {
-    EmitSignal(emu, X64_SIGTRAP, NULL, 3);
+    EmitTrapAt(emu, "dynarec-int3-unknown", R_RIP ? R_RIP - 1 : 0, R_RIP, 3);
+}
+
+void native_int3_at(x64emu_t* emu, uintptr_t opcode_start, uintptr_t next_ip, int source_id)
+{
+    const char* source = "dynarec-int3";
+    if(source_id == 1)
+        source = "dynarec-cc";
+    else if(source_id == 2)
+        source = "dynarec-cd03";
+    EmitTrapAt(emu, source, opcode_start, next_ip, 3);
 }
 
 void native_div0(x64emu_t* emu)

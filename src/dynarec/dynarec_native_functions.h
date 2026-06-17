@@ -64,6 +64,7 @@ void native_br(x64emu_t* emu);
 void native_priv(x64emu_t* emu);
 void native_gpf(x64emu_t* emu);
 void native_int3(x64emu_t* emu);
+void native_int3_at(x64emu_t* emu, uintptr_t opcode_start, uintptr_t next_ip, int source_id);
 void native_int(x64emu_t* emu, int num);
 void native_wineint_at(x64emu_t* emu, int num, uintptr_t interrupt_ip);
 void native_wineint(x64emu_t* emu, int num);

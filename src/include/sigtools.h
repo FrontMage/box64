@@ -34,6 +34,9 @@ typedef struct x64_mcontext_s x64_mcontext_t;
 void emu2mctx(x64_mcontext_t* ctx, x64emu_t* emu);
 // copy (general) REGS / Segments / IP / Flags from mcontext to x64emu (no x87/sse/avx)
 void mctx2emu(x64emu_t*, x64_mcontext_t* ctx);
+void null_rip_trace_record(x64emu_t* emu, const char* source, uintptr_t old_rip, uintptr_t new_rip, uintptr_t rsp, uintptr_t fault_addr, int sig, int err, int code, void* db, void* native_pc);
+void null_rip_trace_dump(x64emu_t* emu, const char* reason);
+void null_rip_trace_set_signal_context(uintptr_t old_rip, uintptr_t new_rip, uintptr_t fault_addr, int sig, int err, int code, void* db, void* native_pc);
 
 void add_unaligned_address(uintptr_t addr);
 int is_addr_unaligned(uintptr_t addr);

@@ -3029,7 +3029,10 @@ uintptr_t dynarec64_00(dynarec_arm_t* dyn, uintptr_t addr, uintptr_t ip, int nin
                     B_MARK(cEQ);
                     GETIP(addr);  // update RIP
                     STORE_XEMU_CALL(xRIP);
-                    CALL_S(const_native_int3, -1);
+                    MOV64x(x1, addr - 1);
+                    MOV64x(x2, addr);
+                    MOV32w(x3, 1);
+                    CALL_S(const_native_int3_at, -1);
                     LOAD_XEMU_CALL(xRIP);
                     MARK;
                     jump_to_epilog(dyn, addr, 0, ninst);
@@ -3101,7 +3104,10 @@ uintptr_t dynarec64_00(dynarec_arm_t* dyn, uintptr_t addr, uintptr_t ip, int nin
                 }
                 GETIP(addr);
                 STORE_XEMU_CALL(xRIP);
-                CALL_S(const_native_int3, -1);
+                MOV64x(x1, ip);
+                MOV64x(x2, addr);
+                MOV32w(x3, 2);
+                CALL_S(const_native_int3_at, -1);
                 LOAD_XEMU_CALL(xRIP);
                 jump_to_epilog(dyn, 0, xRIP, ninst);
                 *need_epilog = 0;

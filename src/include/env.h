@@ -51,6 +51,11 @@ extern char* ftrace_name;
     BOOLEAN(BOX64_WINE_COPY_THUNK_TRACE, wine_copy_thunk_trace, 0, 0)          \
     BOOLEAN(BOX64_WINE_PAGEEND_PROBE_PROOF, wine_pageend_probe_proof, 0, 0)    \
     BOOLEAN(BOX64_WINE_CONTINUE_TRACE, wine_continue_trace, 0, 0)              \
+    BOOLEAN(BOX64_WINE_EXCEPTION_TX_TRACE, wine_exception_tx_trace, 0, 0)       \
+    BOOLEAN(BOX64_WINE_NULL_RIP_TRACE, wine_null_rip_trace, 0, 0)              \
+    BOOLEAN(BOX64_WINE_PROBE_COUNTER, wine_probe_counter, 0, 0)                \
+    BOOLEAN(BOX64_WINE_TRAP_RIP_TRACE, wine_trap_rip_trace, 0, 0)              \
+    STRING(BOX64_WINE_SEMANTIC_TRACE, wine_semantic_trace, 0)                  \
     INTEGER(BOX64_CPUTYPE, cputype, 0, 0, 1, 1)                               \
     BOOLEAN(BOX64_CRASHHANDLER, dummy_crashhandler, 1, 0)                     \
     BOOLEAN(BOX64_DLSYM_ERROR, dlsym_error, 0, 0)                             \

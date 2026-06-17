@@ -57,6 +57,9 @@
 #endif //arch
 #endif
 
+extern __thread uintptr_t box64_guest_interrupt_ip;
+extern __thread uintptr_t box64_guest_trap_context_ip;
+
 
 /* Definitions taken from the kernel headers.  */
 enum
@@ -100,6 +103,23 @@ enum
   I386_SS
 # define I386_SS        I386_SS
 };
+
+static void synth_exec_pagefault_32(i386_ucontext_t* sigcontext, siginfo_t* info2,
+    siginfo_t* info, uintptr_t fault_ip, uint32_t mmapped, uint32_t sysmapped, uint32_t real_prot)
+{
+    (void)info;
+    sigcontext->uc_mcontext.gregs[I386_TRAPNO] = 14;
+    sigcontext->uc_mcontext.gregs[I386_ERR] = 0x14 | ((sysmapped && !(real_prot & PROT_READ)) ? 0 : 1);
+    info2->si_errno = 0;
+    info2->_sifields._sigfault.__si_addr = (void*)fault_ip;
+    info2->si_code = mmapped ? SEGV_ACCERR : SEGV_MAPERR;
+    if(BOX64ENV(wine_exception_trace))
+        printf_log(LOG_INFO, "%04d|SYNTH_EXEC_PF32 fault_ip=%p si_addr=%p si_code=0x%x trapno=0x%lx err=0x%lx projected_info0=8 projected_info1=%p\n",
+            GetTID(), (void*)fault_ip, info2->_sifields._sigfault.__si_addr, info2->si_code,
+            sigcontext->uc_mcontext.gregs[I386_TRAPNO],
+            sigcontext->uc_mcontext.gregs[I386_ERR],
+            info2->_sifields._sigfault.__si_addr);
+}
 
 typedef uint32_t i386_gregset_t[19];
 struct i386_fpreg
@@ -617,11 +637,8 @@ int my_sigactionhandler_oldcode_32(x64emu_t* emu, int32_t sig, int simple, sigin
                 info2->si_errno = 0;
                 info2->_sifields._sigfault.__si_addr = 0;
             } else if (info->si_errno==0xecec) {
-                // no excute bit on segment
-                sigcontext->uc_mcontext.gregs[I386_ERR] = 0x14|((sysmapped && !(real_prot&PROT_READ))?0:1);
-                sigcontext->uc_mcontext.gregs[I386_TRAPNO] = 14;
-                if(!mmapped) info2->si_code = 1;
-                info2->si_errno = 0;
+                synth_exec_pagefault_32(sigcontext, info2, info, sigcontext->uc_mcontext.gregs[I386_EIP],
+                    mmapped, sysmapped, real_prot);
             } else if (info->si_errno==0xb09d) {
                 // bound exception
                 sigcontext->uc_mcontext.gregs[I386_ERR] = 0;
@@ -662,6 +679,8 @@ int my_sigactionhandler_oldcode_32(x64emu_t* emu, int32_t sig, int simple, sigin
                 sigcontext->uc_mcontext.gregs[I386_ERR] = 0;
             } else if (int_n==0x29 || int_n==0x2c || int_n==0x2d) {
                 sigcontext->uc_mcontext.gregs[I386_ERR] = 0x02|(int_n<<3);
+                if(int_n==0x2d)
+                    sigcontext->uc_mcontext.gregs[I386_EIP] += 3;
             } else {
                 sigcontext->uc_mcontext.gregs[I386_ERR] = 0x0a|(int_n<<3);
                 sigcontext->uc_mcontext.gregs[I386_TRAPNO] = 13;
@@ -694,6 +713,15 @@ int my_sigactionhandler_oldcode_32(x64emu_t* emu, int32_t sig, int simple, sigin
     } else {
         skip = 3;   // other signal can resume in interpretor
     }
+    uintptr_t guest_interrupt_ip = (info && info->si_errno==0xdead && info->si_code!=0x2d)?box64_guest_interrupt_ip:0;
+    box64_guest_interrupt_ip = 0;
+    if(guest_interrupt_ip)
+        sigcontext->uc_mcontext.gregs[I386_EIP] = guest_interrupt_ip;
+    else if(info && info->si_errno==0xdead && info->si_code==0x2d && BOX64ENV(wine_exception_trace))
+        printf_log(LOG_INFO, "%04d|WINE_INT32 keep-adjusted-context int=0x2d eip=%p current_eip=%p\n",
+            GetTID(), from_ptrv(sigcontext->uc_mcontext.gregs[I386_EIP]), (void*)(uintptr_t)R_EIP);
+    if(sig==X64_SIGTRAP && box64_guest_trap_context_ip)
+        sigcontext->uc_mcontext.gregs[I386_EIP] = box64_guest_trap_context_ip;
     //TODO: SIGABRT generate what?
     printf_log((sig==10)?LOG_DEBUG:log_minimum, "Signal32 %d: si_addr=%p, TRAPNO=%d, ERR=%d, RIP=%p, prot:%x, mmaped:%d\n", sig, from_ptrv(info2->_sifields._sigfault.__si_addr), sigcontext->uc_mcontext.gregs[I386_TRAPNO], sigcontext->uc_mcontext.gregs[I386_ERR],from_ptrv(sigcontext->uc_mcontext.gregs[I386_EIP]), prot, mmapped);
     // call the signal handler

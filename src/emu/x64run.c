@@ -24,6 +24,7 @@
 #include "mysignal.h"
 #include "custommem.h"
 #include "bridge.h"
+#include "sigtools.h"
 #include "elfloader.h"
 #ifdef DYNAREC
 #include "../dynarec/native_lock.h"
@@ -98,6 +99,7 @@ int Run(x64emu_t *emu, int step)
         return 0;
     if(addr==0) {
         // Some programs, like VB6 VARA.exe, need to trigger that segfault to actually run... (ticket #830 in box86)
+        null_rip_trace_dump(emu, "Run-entry-null-rip");
         trace_null_run_context(emu, addr);
     }
     //ref opcode: http://ref.x64asm.net/geek32.html#xA1
@@ -1744,7 +1746,7 @@ x64emurun:
             } else if (tmp8u==0x03) {
                 R_RIP = addr;
                 #ifndef TEST_INTERPRETER
-                EmitSignal(emu, X64_SIGTRAP, NULL, 3);
+                EmitTrapAt(emu, "interp-cd03", op_start, addr, 3);
                 STEP2;
                 #endif
             } else {

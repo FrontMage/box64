@@ -25,6 +25,93 @@ KHASH_SET_INIT_INT64(unaligned)
 static kh_unaligned_t    *unaligned = NULL;
 static kh_unaligned_t    *autosmc = NULL;
 
+typedef struct null_rip_trace_entry_s {
+    const char* source;
+    uintptr_t old_rip;
+    uintptr_t new_rip;
+    uintptr_t rsp;
+    uintptr_t fault_addr;
+    int sig;
+    int err;
+    int code;
+    void* db;
+    void* native_pc;
+} null_rip_trace_entry_t;
+
+#define NULL_RIP_TRACE_SLOTS 32
+static __thread null_rip_trace_entry_t null_rip_trace_ring[NULL_RIP_TRACE_SLOTS] = {0};
+static __thread uint32_t null_rip_trace_next = 0;
+static __thread uintptr_t null_rip_signal_old = 0;
+static __thread uintptr_t null_rip_signal_new = 0;
+static __thread uintptr_t null_rip_signal_fault = 0;
+static __thread int null_rip_signal_sig = 0;
+static __thread int null_rip_signal_err = 0;
+static __thread int null_rip_signal_code = 0;
+static __thread void* null_rip_signal_db = NULL;
+static __thread void* null_rip_signal_native_pc = NULL;
+
+void null_rip_trace_record(x64emu_t* emu, const char* source, uintptr_t old_rip, uintptr_t new_rip, uintptr_t rsp, uintptr_t fault_addr, int sig, int err, int code, void* db, void* native_pc)
+{
+    if(!BOX64ENV(wine_null_rip_trace))
+        return;
+    uint32_t slot = null_rip_trace_next++ & (NULL_RIP_TRACE_SLOTS - 1);
+    null_rip_trace_ring[slot] = (null_rip_trace_entry_t){
+        .source = source,
+        .old_rip = old_rip,
+        .new_rip = new_rip,
+        .rsp = rsp,
+        .fault_addr = fault_addr,
+        .sig = sig,
+        .err = err,
+        .code = code,
+        .db = db,
+        .native_pc = native_pc,
+    };
+    if(!old_rip || !new_rip) {
+        printf_log(LOG_INFO, "%04d|NULL_RIP_WRITE source=%s old_rip=%p new_rip=%p rsp=%p fault=%p sig=%d err=0x%x code=0x%x db=%p native_pc=%p emu_rip=%p emu_rsp=%p eflags=0x%llx\n",
+            GetTID(), source?source:"?", (void*)old_rip, (void*)new_rip, (void*)rsp,
+            (void*)fault_addr, sig, err, code, db, native_pc,
+            emu?(void*)R_RIP:NULL, emu?(void*)R_RSP:NULL,
+            emu?(unsigned long long)emu->eflags.x64:0ULL);
+    }
+}
+
+void null_rip_trace_set_signal_context(uintptr_t old_rip, uintptr_t new_rip, uintptr_t fault_addr, int sig, int err, int code, void* db, void* native_pc)
+{
+    null_rip_signal_old = old_rip;
+    null_rip_signal_new = new_rip;
+    null_rip_signal_fault = fault_addr;
+    null_rip_signal_sig = sig;
+    null_rip_signal_err = err;
+    null_rip_signal_code = code;
+    null_rip_signal_db = db;
+    null_rip_signal_native_pc = native_pc;
+}
+
+void null_rip_trace_dump(x64emu_t* emu, const char* reason)
+{
+    if(!BOX64ENV(wine_null_rip_trace))
+        return;
+    printf_log(LOG_INFO, "%04d|NULL_RIP_RING_DUMP reason=%s next=%u current_rip=%p current_rsp=%p eflags=0x%llx signal_old=%p signal_new=%p signal_fault=%p signal_sig=%d signal_err=0x%x signal_code=0x%x signal_db=%p signal_native_pc=%p\n",
+        GetTID(), reason?reason:"?", null_rip_trace_next,
+        emu?(void*)R_RIP:NULL, emu?(void*)R_RSP:NULL,
+        emu?(unsigned long long)emu->eflags.x64:0ULL,
+        (void*)null_rip_signal_old, (void*)null_rip_signal_new,
+        (void*)null_rip_signal_fault, null_rip_signal_sig,
+        null_rip_signal_err, null_rip_signal_code,
+        null_rip_signal_db, null_rip_signal_native_pc);
+    uint32_t total = null_rip_trace_next < NULL_RIP_TRACE_SLOTS ? null_rip_trace_next : NULL_RIP_TRACE_SLOTS;
+    uint32_t start = null_rip_trace_next > total ? null_rip_trace_next - total : 0;
+    for(uint32_t i = 0; i < total; ++i) {
+        uint32_t idx = (start + i) & (NULL_RIP_TRACE_SLOTS - 1);
+        null_rip_trace_entry_t* e = &null_rip_trace_ring[idx];
+        printf_log(LOG_INFO, "%04d|NULL_RIP_RING idx=%u source=%s old_rip=%p new_rip=%p rsp=%p fault=%p sig=%d err=0x%x code=0x%x db=%p native_pc=%p\n",
+            GetTID(), start + i, e->source?e->source:"?", (void*)e->old_rip,
+            (void*)e->new_rip, (void*)e->rsp, (void*)e->fault_addr,
+            e->sig, e->err, e->code, e->db, e->native_pc);
+    }
+}
+
 void add_unaligned_address(uintptr_t addr)
 {
     if(!unaligned)
@@ -736,6 +823,12 @@ void emu2mctx(x64_mcontext_t* ctx, x64emu_t* emu)
 
 void mctx2emu(x64emu_t* emu, x64_mcontext_t* ctx)
 {
+    uintptr_t old_rip = R_RIP;
+    uintptr_t ctx_rip = ctx->gregs[X64_RIP];
+    uintptr_t ctx_rsp = ctx->gregs[X64_RSP];
+    null_rip_trace_record(emu, "mctx2emu-before", old_rip, ctx_rip, ctx_rsp,
+        null_rip_signal_fault, null_rip_signal_sig, null_rip_signal_err,
+        null_rip_signal_code, null_rip_signal_db, null_rip_signal_native_pc);
     #define GO(R)   emu->regs[_##R].q[0]=ctx->gregs[X64_R##R]
     GO(AX);
     GO(CX);
@@ -771,6 +864,9 @@ void mctx2emu(x64emu_t* emu, x64_mcontext_t* ctx)
     seg = (ctx->gregs[X64_CSGSFS] >> 48)&0xffff;
     GO(SS);
     #undef GO
+    null_rip_trace_record(emu, "mctx2emu-after", old_rip, R_RIP, R_RSP,
+        null_rip_signal_fault, null_rip_signal_sig, null_rip_signal_err,
+        null_rip_signal_code, null_rip_signal_db, null_rip_signal_native_pc);
 }
 #ifdef DYNAREC
 void copyEmu2USignalCTXreg(ucontext_t* p, x64emu_t* emu, void* new_pc)

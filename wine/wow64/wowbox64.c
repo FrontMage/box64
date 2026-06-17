@@ -60,6 +60,91 @@ NTSTATUS(WINAPI* __wine_unix_call_dispatcher)(unixlib_handle_t, unsigned int, vo
 #define ROUND_SIZE(addr, size) (((SIZE_T)(size) + ((UINT_PTR)(addr) & page_mask) + page_mask) & ~page_mask)
 static const UINT_PTR page_mask = 0xfff;
 
+#define WOW64_EFLAGS_RESET_CLEAR_MASK    (0x100U | 0x10000U)
+#define WOW64_EFLAGS_CONTINUE_CLEAR_MASK (0x100U | 0x400U | 0x10000U)
+
+static int wine_semantic_trace_has(const char* name)
+{
+    const char* trace = BOX64ENV(wine_semantic_trace);
+    if (!trace || !name)
+        return 0;
+    return strstr(trace, "all") || strstr(trace, name);
+}
+
+static void semantic_wow64_contextflags_log(const char* stage, WOW64_CONTEXT* ctx, x64emu_t* emu, WOW64_CPURESERVED* cpu)
+{
+    if (!wine_semantic_trace_has("contextflags") || !ctx)
+        return;
+    printf_log(LOG_INFO, "%04d|SEMANTIC_CONTEXTFLAGS stage=%s flags=0x%lx eip=%p esp=%p eflags=0x%lx eax=0x%lx ecx=0x%lx edx=0x%lx segcs=0x%lx segss=0x%lx cpu_flags=0x%x emu_rip=%p emu_rsp=%p emu_eflags=0x%llx\n",
+        GetCurrentThreadId(), stage ? stage : "?",
+        (unsigned long)ctx->ContextFlags,
+        (void*)(uintptr_t)ctx->Eip, (void*)(uintptr_t)ctx->Esp,
+        (unsigned long)ctx->EFlags,
+        (unsigned long)ctx->Eax, (unsigned long)ctx->Ecx, (unsigned long)ctx->Edx,
+        (unsigned long)ctx->SegCs, (unsigned long)ctx->SegSs,
+        cpu ? cpu->Flags : 0,
+        emu ? (void*)R_RIP : NULL, emu ? (void*)R_RSP : NULL,
+        emu ? (unsigned long long)emu->eflags.x64 : 0ULL);
+    if (!ctx->ContextFlags)
+        printf_log(LOG_INFO, "%04d|SEMANTIC_CONTEXTFLAGS_MISMATCH stage=%s flags=0 eip=%p esp=%p eflags=0x%lx\n",
+            GetCurrentThreadId(), stage ? stage : "?",
+            (void*)(uintptr_t)ctx->Eip, (void*)(uintptr_t)ctx->Esp,
+            (unsigned long)ctx->EFlags);
+}
+
+static void sanitize_wow64_eflags(WOW64_CONTEXT* ctx, DWORD mask, const char* source)
+{
+    if (!ctx)
+        return;
+    DWORD old = ctx->EFlags;
+    DWORD sanitized = old & ~mask;
+    if (old == sanitized)
+        return;
+    ctx->EFlags = sanitized;
+    if (wine_semantic_trace_has("eflags"))
+        printf_log(LOG_INFO, "%04d|SEMANTIC_WOW64_EFLAGS_SANITIZE source=%s old=0x%lx new=0x%lx cleared=0x%lx eip=%p esp=%p flags=0x%lx\n",
+            GetCurrentThreadId(), source ? source : "?",
+            (unsigned long)old, (unsigned long)sanitized,
+            (unsigned long)(old & mask),
+            (void*)(uintptr_t)ctx->Eip, (void*)(uintptr_t)ctx->Esp,
+            (unsigned long)ctx->ContextFlags);
+}
+
+static void trace_wow64_continue_target(const char* stage, WOW64_CONTEXT* ctx, x64emu_t* emu, WOW64_CPURESERVED* cpu)
+{
+    if (!BOX64ENV(wine_continue_trace) || !ctx)
+        return;
+    printf_log(LOG_INFO,
+        "%04d|WOW64_CONTINUE_TARGET stage=%s eip=%p esp=%p eflags=0x%lx eax=0x%lx ebx=0x%lx ecx=0x%lx edx=0x%lx esi=0x%lx edi=0x%lx ebp=0x%lx segcs=0x%lx segss=0x%lx cpu_flags=0x%x emu_rip=%p emu_rsp=%p emu_eflags=0x%llx\n",
+        GetCurrentThreadId(), stage ? stage : "?",
+        (void*)(uintptr_t)ctx->Eip, (void*)(uintptr_t)ctx->Esp,
+        (unsigned long)ctx->EFlags,
+        (unsigned long)ctx->Eax, (unsigned long)ctx->Ebx,
+        (unsigned long)ctx->Ecx, (unsigned long)ctx->Edx,
+        (unsigned long)ctx->Esi, (unsigned long)ctx->Edi,
+        (unsigned long)ctx->Ebp,
+        (unsigned long)ctx->SegCs, (unsigned long)ctx->SegSs,
+        cpu ? cpu->Flags : 0,
+        emu ? (void*)R_RIP : NULL,
+        emu ? (void*)R_RSP : NULL,
+        emu ? (unsigned long long)emu->eflags.x64 : 0ULL);
+}
+
+static void trace_wow64_first_exec(const char* stage, WOW64_CONTEXT* ctx, x64emu_t* emu)
+{
+    if (!BOX64ENV(wine_continue_trace) || !ctx || !emu)
+        return;
+    printf_log(LOG_INFO,
+        "%04d|WOW64_FIRST_EXEC stage=%s expected_eip=%p actual_eip=%p expected_esp=%p actual_esp=%p expected_eflags=0x%lx actual_eflags=0x%llx cs=0x%lx ss=0x%lx eax=%p ebx=%p ecx=%p edx=%p esi=%p edi=%p ebp=%p\n",
+        GetCurrentThreadId(), stage ? stage : "?",
+        (void*)(uintptr_t)ctx->Eip, (void*)R_RIP,
+        (void*)(uintptr_t)ctx->Esp, (void*)R_RSP,
+        (unsigned long)ctx->EFlags, (unsigned long long)emu->eflags.x64,
+        (unsigned long)ctx->SegCs, (unsigned long)ctx->SegSs,
+        (void*)R_RAX, (void*)R_RBX, (void*)R_RCX, (void*)R_RDX,
+        (void*)R_RSI, (void*)R_RDI, (void*)R_RBP);
+}
+
 /* reserved TEB64 TLS slots for Wow64
 #define WOW64_TLS_CPURESERVED      1
 #define WOW64_TLS_TEMPLIST         3
@@ -153,6 +238,7 @@ void box_to_fpu(WOW64_CONTEXT* ctx, x64emu_t* emu)
 
 static void box_to_wow64_context(WOW64_CONTEXT* ctx, x64emu_t* emu)
 {
+    semantic_wow64_contextflags_log("box_to_wow64_context_before", ctx, emu, NULL);
     ctx->Eax = R_EAX;
     ctx->Ebx = R_EBX;
     ctx->Ecx = R_ECX;
@@ -170,6 +256,7 @@ static void box_to_wow64_context(WOW64_CONTEXT* ctx, x64emu_t* emu)
     ctx->SegSs = R_SS & 0xffff;
     ctx->EFlags = emu->eflags.x64;
     box_to_fpu(ctx, emu);
+    semantic_wow64_contextflags_log("box_to_wow64_context_after", ctx, emu, NULL);
 }
 
 static NTSTATUS invalidate_mapped_section(PVOID addr)
@@ -340,9 +427,13 @@ NTSTATUS WINAPI BTCpuResetToConsistentState(EXCEPTION_POINTERS* ptrs)
         return STATUS_SUCCESS;
 
     if (emu && wow_ctx) {
+        semantic_wow64_contextflags_log("BTCpuResetToConsistentState_before", wow_ctx, emu, cpu);
         box_to_wow64_context(wow_ctx, emu);
+        sanitize_wow64_eflags(wow_ctx, WOW64_EFLAGS_RESET_CLEAR_MASK, "BTCpuResetToConsistentState");
+        semantic_wow64_contextflags_log("BTCpuResetToConsistentState_after_box_to_wow64", wow_ctx, emu, cpu);
         rec->ExceptionAddress = ULongToPtr(wow_ctx->Eip);
         NtSetInformationThread(GetCurrentThread(), ThreadWow64Context, wow_ctx, sizeof(*wow_ctx));
+        semantic_wow64_contextflags_log("BTCpuResetToConsistentState_after_NtSetInformationThread", wow_ctx, emu, cpu);
     }
 
     /* Replace the host context with one captured before JIT entry so host code can unwind */
@@ -354,7 +445,16 @@ NTSTATUS WINAPI BTCpuResetToConsistentState(EXCEPTION_POINTERS* ptrs)
 NTSTATUS WINAPI BTCpuSetContext(HANDLE thread, HANDLE process, void* unknown, WOW64_CONTEXT* ctx)
 {
     printf_log(LOG_DEBUG, "BTCpuSetContext(%p, %p, %p, %p)\n", thread, process, unknown, ctx);
-    return NtSetInformationThread(thread, ThreadWow64Context, ctx, sizeof(*ctx));
+    x64emu_t* emu = NtCurrentTeb()->TlsSlots[WOW64_TLS_EMU];
+    WOW64_CPURESERVED* cpu = NtCurrentTeb()->TlsSlots[WOW64_TLS_CPURESERVED];
+    semantic_wow64_contextflags_log("BTCpuSetContext_input", ctx, emu, cpu);
+    trace_wow64_continue_target("BTCpuSetContext_input", ctx, emu, cpu);
+    sanitize_wow64_eflags(ctx, WOW64_EFLAGS_CONTINUE_CLEAR_MASK, "BTCpuSetContext");
+    trace_wow64_continue_target("BTCpuSetContext_sanitized", ctx, emu, cpu);
+    NTSTATUS status = NtSetInformationThread(thread, ThreadWow64Context, ctx, sizeof(*ctx));
+    printf_log(LOG_INFO, "%04d|WOW64_CONTINUE_TARGET stage=BTCpuSetContext_commit status=0x%08x eip=%p esp=%p eflags=0x%lx\n",
+        GetCurrentThreadId(), status, (void*)(uintptr_t)ctx->Eip, (void*)(uintptr_t)ctx->Esp, (unsigned long)ctx->EFlags);
+    return status;
 }
 
 void WINAPI BTCpuSimulate(void)
@@ -368,6 +468,9 @@ void WINAPI BTCpuSimulate(void)
     RtlCaptureContext(&entry_context);
     NtCurrentTeb()->TlsSlots[WOW64_TLS_ENTRY_CONTEXT] = &entry_context;
 
+    sanitize_wow64_eflags(ctx, WOW64_EFLAGS_CONTINUE_CLEAR_MASK, "BTCpuSimulate");
+    semantic_wow64_contextflags_log("BTCpuSimulate_before_apply", ctx, emu, cpu);
+    trace_wow64_continue_target("BTCpuSimulate_before_apply", ctx, emu, cpu);
     R_EAX = ctx->Eax;
     R_EBX = ctx->Ebx;
     R_ECX = ctx->Ecx;
@@ -388,6 +491,9 @@ void WINAPI BTCpuSimulate(void)
     emu->win64_teb = (uint64_t)NtCurrentTeb();
 
     fpu_to_box(ctx, emu);
+    semantic_wow64_contextflags_log("BTCpuSimulate_after_apply", ctx, emu, cpu);
+    trace_wow64_continue_target("BTCpuSimulate_after_apply", ctx, emu, cpu);
+    trace_wow64_first_exec("BTCpuSimulate_after_apply", ctx, emu);
 
     if (box64env.dynarec)
         DynaRun(emu);
@@ -438,6 +544,7 @@ void EmitInterruptionImpl(x64emu_t* emu, int code)
         ctx->Ebp = R_EBP;
         ctx->EFlags = emu->eflags.x64;
         cpu->Flags = 0;
+        semantic_wow64_contextflags_log("EmitInterruption_2e_before_dispatch", ctx, emu, cpu);
 
         box_to_fpu(ctx, emu);
 
@@ -454,6 +561,8 @@ void EmitInterruptionImpl(x64emu_t* emu, int code)
         }
 
         fpu_to_box(ctx, emu);
+        semantic_wow64_contextflags_log("EmitInterruption_2e_after_dispatch", ctx, emu, cpu);
+        sanitize_wow64_eflags(ctx, WOW64_EFLAGS_CONTINUE_CLEAR_MASK, "EmitInterruption_2e");
 
         R_EBX = ctx->Ebx;
         R_ESI = ctx->Esi;
@@ -470,6 +579,7 @@ void EmitInterruptionImpl(x64emu_t* emu, int code)
             emu->segs_offs[_FS] = calculate_fs();
             emu->eflags.x64 = ctx->EFlags;
         }
+        semantic_wow64_contextflags_log("EmitInterruption_2e_after_apply", ctx, emu, cpu);
     } else {
         RtlRaiseStatus(STATUS_ACCESS_VIOLATION);
     }

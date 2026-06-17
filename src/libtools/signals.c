@@ -14,6 +14,7 @@
 #include <sys/stat.h>
 #include <sys/mman.h>
 #include <pthread.h>
+#include <time.h>
 #ifndef ANDROID
 #include <execinfo.h>
 #endif
@@ -81,6 +82,28 @@ static __thread JUMPBUFF signal_jmpbuf;
 static __thread int signal_jmpbuf_active = 0;
 __thread uintptr_t box64_guest_fault_ip = 0;
 __thread uintptr_t box64_guest_interrupt_ip = 0;
+__thread uintptr_t box64_guest_trap_opcode_start = 0;
+__thread uintptr_t box64_guest_trap_next_ip = 0;
+__thread const char* box64_guest_trap_source = NULL;
+__thread uintptr_t box64_guest_trap_context_ip = 0;
+
+static void synth_exec_pagefault_64(x64_ucontext_t* sigcontext, siginfo_t* info2,
+    siginfo_t* info, uintptr_t fault_ip, uint32_t mmapped, uint32_t sysmapped, uint32_t real_prot)
+{
+    (void)info;
+    sigcontext->uc_mcontext.gregs[X64_TRAPNO] = 14;
+    /* x86 #PF execute fault: protection violation/user/instruction fetch. */
+    sigcontext->uc_mcontext.gregs[X64_ERR] = 0x14 | ((sysmapped && !(real_prot & PROT_READ)) ? 0 : 1);
+    info2->si_errno = 0;
+    info2->si_addr = (void*)fault_ip;
+    info2->si_code = mmapped ? SEGV_ACCERR : SEGV_MAPERR;
+    if(BOX64ENV(wine_exception_trace))
+        printf_log(LOG_INFO, "%04d|SYNTH_EXEC_PF64 fault_ip=%p si_addr=%p si_code=0x%x trapno=0x%llx err=0x%llx projected_info0=8 projected_info1=%p\n",
+            GetTID(), (void*)fault_ip, info2->si_addr, info2->si_code,
+            (unsigned long long)sigcontext->uc_mcontext.gregs[X64_TRAPNO],
+            (unsigned long long)sigcontext->uc_mcontext.gregs[X64_ERR],
+            info2->si_addr);
+}
 
 typedef struct wine_continue_trace_s {
     int pending;
@@ -121,6 +144,299 @@ typedef struct wine_continue_trace_s {
 
 static __thread wine_continue_trace_t wine_continue_trace_state = {0};
 
+typedef struct wine_exception_tx_s {
+    int active;
+    int id;
+    int sig;
+    int code;
+    int err;
+    int trapno;
+    int si_errno;
+    int changed;
+    int skip;
+    int dynarec;
+    int first_seen;
+    int rip_match;
+    int rsp_match;
+    int regs_match;
+    const char* source;
+    const char* first_mode;
+    void* db;
+    uintptr_t old_rip;
+    uintptr_t old_rsp;
+    uint64_t old_eflags;
+    uintptr_t fault_addr;
+    uintptr_t new_rip;
+    uintptr_t new_rsp;
+    uint64_t new_eflags;
+    uintptr_t apply_rip;
+    uintptr_t apply_rsp;
+    uint64_t apply_eflags;
+    uintptr_t first_rip;
+    uintptr_t first_rsp;
+    uint64_t first_eflags;
+    uintptr_t rax;
+    uintptr_t rbx;
+    uintptr_t rcx;
+    uintptr_t rdx;
+    uintptr_t rsi;
+    uintptr_t rdi;
+    uintptr_t rbp;
+    uintptr_t r8;
+    uintptr_t r9;
+    uintptr_t r10;
+    uintptr_t r11;
+    uintptr_t r12;
+    uintptr_t r13;
+    uintptr_t r14;
+    uintptr_t r15;
+} wine_exception_tx_t;
+
+typedef struct wine_exception_tx_counter_s {
+    uintptr_t old_rip;
+    uintptr_t new_rip;
+    uintptr_t fault_addr;
+    int sig;
+    int code;
+    int err;
+    uint64_t count;
+    uint64_t last_printed_bucket;
+} wine_exception_tx_counter_t;
+
+#define WINE_EXCEPTION_TX_COUNTER_SLOTS 32
+#define WINE_EXCEPTION_TX_TOP 8
+#define WINE_EXCEPTION_TX_INTERVAL_US 10000000LL
+#define WINE_EXCEPTION_TX_REPEAT_FIRST 32ULL
+#define WINE_EXCEPTION_TX_REPEAT_STEP 256ULL
+
+static __thread wine_exception_tx_t wine_exception_tx_state = {0};
+static __thread wine_exception_tx_counter_t wine_exception_tx_counters[WINE_EXCEPTION_TX_COUNTER_SLOTS] = {0};
+static __thread int wine_exception_tx_next_id = 0;
+static __thread int64_t wine_exception_tx_last_summary = 0;
+
+typedef struct wine_probe_counter_s {
+    uintptr_t old_rip;
+    uintptr_t new_rip;
+    uintptr_t fault;
+    int sig;
+    int code;
+    int err;
+    uint64_t count;
+    uint64_t snapshot_count;
+} wine_probe_counter_t;
+
+#define WINE_PROBE_COUNTER_SLOTS 32
+#define WINE_PROBE_COUNTER_TOP 8
+#define WINE_PROBE_COUNTER_INTERVAL_US 10000000LL
+#define WINE_PROBE_HOT_OLD_RIP 0x6ffdb92f53ULL
+#define WINE_PROBE_HOT_OPCODE 0x6ffdb92f52ULL
+#define WINE_PROBE_HOT_SAMPLE_EVERY 1000ULL
+
+static __thread wine_probe_counter_t wine_probe_counters[WINE_PROBE_COUNTER_SLOTS] = {0};
+static __thread int64_t wine_probe_counter_last_dump = 0;
+static __thread uint64_t wine_probe_hot_snapshot_count = 0;
+
+typedef struct wine_semantic_fpstate_s {
+    int active;
+    uint64_t before_ucontext_hash;
+    uint64_t after_ucontext_hash;
+    uint64_t before_emu_hash;
+    uint32_t before_mxcsr;
+    uint32_t after_mxcsr;
+    uint32_t before_emu_mxcsr;
+    uint32_t after_emu_mxcsr;
+} wine_semantic_fpstate_t;
+
+static __thread wine_semantic_fpstate_t wine_semantic_fpstate = {0};
+
+static int wine_semantic_trace_has(const char* name)
+{
+    const char* trace = BOX64ENV(wine_semantic_trace);
+    if(!trace || !name)
+        return 0;
+    return strstr(trace, "all") || strstr(trace, name);
+}
+
+#define WINE_SEMANTIC_EFLAGS_INTERESTING (0x100ULL | 0x400ULL | 0x4000ULL | 0x10000ULL)
+#define WINE_SEMANTIC_EFLAGS_PROTON_RESET_MASK (0x100ULL | 0x10000ULL)
+#define WINE_SEMANTIC_EFLAGS_PROTON_CONTINUE_MASK (0x100ULL | 0x400ULL | 0x10000ULL)
+#define WINE_EFLAGS_RESTORE_CLEAR_MASK (0x100ULL | 0x400ULL | 0x10000ULL)
+
+static void wine_sanitize_restore_eflags(x64_ucontext_t* ctx, const char* source)
+{
+    if(!ctx)
+        return;
+    uint64_t old = ctx->uc_mcontext.gregs[X64_EFL];
+    uint64_t sanitized = old & ~WINE_EFLAGS_RESTORE_CLEAR_MASK;
+    if(old == sanitized)
+        return;
+    ctx->uc_mcontext.gregs[X64_EFL] = sanitized;
+    if(wine_semantic_trace_has("eflags"))
+        printf_log(LOG_INFO, "%04d|SEMANTIC_EFLAGS_SANITIZE source=%s old=0x%llx new=0x%llx cleared=0x%llx rip=%p rsp=%p\n",
+            GetTID(), source?source:"?", (unsigned long long)old,
+            (unsigned long long)sanitized,
+            (unsigned long long)(old & WINE_EFLAGS_RESTORE_CLEAR_MASK),
+            (void*)ctx->uc_mcontext.gregs[X64_RIP],
+            (void*)ctx->uc_mcontext.gregs[X64_RSP]);
+}
+
+static uint64_t wine_semantic_hash_bytes(const void* data, size_t size)
+{
+    const uint8_t* p = (const uint8_t*)data;
+    uint64_t h = 1469598103934665603ULL;
+    for(size_t i = 0; i < size; ++i) {
+        h ^= p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static uint64_t wine_semantic_hash_mix(uint64_t h, const void* data, size_t size)
+{
+    uint64_t v = wine_semantic_hash_bytes(data, size);
+    h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    return h;
+}
+
+static struct x64_libc_fpstate* wine_semantic_ucontext_fp(x64_ucontext_t* ctx)
+{
+    if(!ctx)
+        return NULL;
+    if(ctx->uc_mcontext.fpregs)
+        return ctx->uc_mcontext.fpregs;
+    return &ctx->xstate;
+}
+
+static uint64_t wine_semantic_hash_ucontext_fp(x64_ucontext_t* ctx)
+{
+    struct x64_libc_fpstate* fp = wine_semantic_ucontext_fp(ctx);
+    if(!fp)
+        return 0;
+    uint64_t h = 1469598103934665603ULL;
+    h = wine_semantic_hash_mix(h, &fp->cwd, sizeof(fp->cwd));
+    h = wine_semantic_hash_mix(h, &fp->swd, sizeof(fp->swd));
+    h = wine_semantic_hash_mix(h, &fp->mxcsr, sizeof(fp->mxcsr));
+    h = wine_semantic_hash_mix(h, fp->st, sizeof(fp->st));
+    h = wine_semantic_hash_mix(h, fp->xmm, sizeof(fp->xmm));
+    return h;
+}
+
+static uint64_t wine_semantic_hash_emu_fp(x64emu_t* emu)
+{
+    if(!emu)
+        return 0;
+    uint64_t h = 1469598103934665603ULL;
+    h = wine_semantic_hash_mix(h, &emu->cw, sizeof(emu->cw));
+    h = wine_semantic_hash_mix(h, &emu->sw, sizeof(emu->sw));
+    h = wine_semantic_hash_mix(h, &emu->mxcsr, sizeof(emu->mxcsr));
+    h = wine_semantic_hash_mix(h, emu->x87, sizeof(emu->x87));
+    h = wine_semantic_hash_mix(h, emu->xmm, sizeof(emu->xmm));
+    return h;
+}
+
+static uint32_t wine_semantic_ucontext_mxcsr(x64_ucontext_t* ctx)
+{
+    struct x64_libc_fpstate* fp = wine_semantic_ucontext_fp(ctx);
+    return fp ? fp->mxcsr : 0;
+}
+
+static void wine_semantic_trace_eflags(const char* stage, x64_ucontext_t* old_ctx, x64_ucontext_t* new_ctx, x64emu_t* emu, int sig, siginfo_t* info)
+{
+    if(!wine_semantic_trace_has("eflags"))
+        return;
+    uint64_t old_flags = old_ctx ? old_ctx->uc_mcontext.gregs[X64_EFL] : (emu ? emu->eflags.x64 : 0);
+    uint64_t new_flags = new_ctx ? new_ctx->uc_mcontext.gregs[X64_EFL] : (emu ? emu->eflags.x64 : 0);
+    uint64_t unexpected_reset = new_flags & WINE_SEMANTIC_EFLAGS_PROTON_RESET_MASK;
+    uint64_t unexpected_continue = new_flags & WINE_SEMANTIC_EFLAGS_PROTON_CONTINUE_MASK;
+    printf_log(LOG_INFO, "%04d|SEMANTIC_EFLAGS stage=%s sig=%d errno=0x%x code=0x%x old=0x%llx new=0x%llx emu=0x%llx interesting_old=0x%llx interesting_new=0x%llx proton_reset_uncleared=0x%llx proton_continue_uncleared=0x%llx tf=%d df=%d nt=%d rf=%d\n",
+        GetTID(), stage?stage:"?", sig, info?info->si_errno:0, info?info->si_code:0,
+        (unsigned long long)old_flags, (unsigned long long)new_flags,
+        (unsigned long long)(emu ? emu->eflags.x64 : 0),
+        (unsigned long long)(old_flags & WINE_SEMANTIC_EFLAGS_INTERESTING),
+        (unsigned long long)(new_flags & WINE_SEMANTIC_EFLAGS_INTERESTING),
+        (unsigned long long)unexpected_reset, (unsigned long long)unexpected_continue,
+        !!(new_flags & 0x100), !!(new_flags & 0x400), !!(new_flags & 0x4000), !!(new_flags & 0x10000));
+    int restore_stage = stage && strstr(stage, "after_mctx2emu");
+    if(restore_stage && (unexpected_reset || unexpected_continue))
+        printf_log(LOG_INFO, "%04d|SEMANTIC_EFLAGS_MISMATCH stage=%s new=0x%llx proton_reset_uncleared=0x%llx proton_continue_uncleared=0x%llx rip=%p rsp=%p\n",
+            GetTID(), stage?stage:"?", (unsigned long long)new_flags,
+            (unsigned long long)unexpected_reset, (unsigned long long)unexpected_continue,
+            new_ctx ? (void*)new_ctx->uc_mcontext.gregs[X64_RIP] : (emu ? (void*)R_RIP : NULL),
+            new_ctx ? (void*)new_ctx->uc_mcontext.gregs[X64_RSP] : (emu ? (void*)R_RSP : NULL));
+}
+
+static void wine_semantic_trace_fp_before(x64emu_t* emu, x64_ucontext_t* ctx, int sig, siginfo_t* info)
+{
+    if(!wine_semantic_trace_has("fpstate"))
+        return;
+    wine_semantic_fpstate_t* s = &wine_semantic_fpstate;
+    memset(s, 0, sizeof(*s));
+    s->active = 1;
+    s->before_ucontext_hash = wine_semantic_hash_ucontext_fp(ctx);
+    s->before_emu_hash = wine_semantic_hash_emu_fp(emu);
+    s->before_mxcsr = wine_semantic_ucontext_mxcsr(ctx);
+    s->before_emu_mxcsr = emu ? emu->mxcsr.x32 : 0;
+    printf_log(LOG_INFO, "%04d|SEMANTIC_FPSTATE stage=before_handler sig=%d errno=0x%x code=0x%x uctx_hash=0x%llx emu_hash=0x%llx uctx_mxcsr=0x%x emu_mxcsr=0x%x rip=%p\n",
+        GetTID(), sig, info?info->si_errno:0, info?info->si_code:0,
+        (unsigned long long)s->before_ucontext_hash, (unsigned long long)s->before_emu_hash,
+        s->before_mxcsr, s->before_emu_mxcsr,
+        ctx ? (void*)ctx->uc_mcontext.gregs[X64_RIP] : NULL);
+}
+
+static void wine_semantic_trace_fp_after_handler(x64emu_t* emu, x64_ucontext_t* old_ctx, x64_ucontext_t* new_ctx, int context_changed, int sig, siginfo_t* info)
+{
+    if(!wine_semantic_trace_has("fpstate") || !wine_semantic_fpstate.active)
+        return;
+    wine_semantic_fpstate_t* s = &wine_semantic_fpstate;
+    s->after_ucontext_hash = wine_semantic_hash_ucontext_fp(new_ctx);
+    s->after_mxcsr = wine_semantic_ucontext_mxcsr(new_ctx);
+    int fp_changed = s->after_ucontext_hash != s->before_ucontext_hash;
+    printf_log(LOG_INFO, "%04d|SEMANTIC_FPSTATE stage=after_handler sig=%d errno=0x%x code=0x%x changed=%d context_changed=%d old_hash=0x%llx new_hash=0x%llx old_mxcsr=0x%x new_mxcsr=0x%x old_rip=%p new_rip=%p\n",
+        GetTID(), sig, info?info->si_errno:0, info?info->si_code:0,
+        fp_changed, context_changed ? 1 : 0,
+        (unsigned long long)s->before_ucontext_hash,
+        (unsigned long long)s->after_ucontext_hash,
+        s->before_mxcsr, s->after_mxcsr,
+        old_ctx ? (void*)old_ctx->uc_mcontext.gregs[X64_RIP] : NULL,
+        new_ctx ? (void*)new_ctx->uc_mcontext.gregs[X64_RIP] : NULL);
+}
+
+static void wine_semantic_trace_fp_after_apply(x64emu_t* emu, const char* source)
+{
+    if(!wine_semantic_trace_has("fpstate") || !wine_semantic_fpstate.active || !emu)
+        return;
+    wine_semantic_fpstate_t* s = &wine_semantic_fpstate;
+    uint64_t after_emu_hash = wine_semantic_hash_emu_fp(emu);
+    s->after_emu_mxcsr = emu->mxcsr.x32;
+    int handler_changed = s->after_ucontext_hash != s->before_ucontext_hash;
+    int emu_matches_handler = after_emu_hash == s->after_ucontext_hash;
+    printf_log(LOG_INFO, "%04d|SEMANTIC_FPSTATE stage=after_apply source=%s handler_changed=%d emu_matches_handler=%d handler_hash=0x%llx emu_hash=0x%llx handler_mxcsr=0x%x emu_mxcsr=0x%x rip=%p rsp=%p\n",
+        GetTID(), source?source:"?", handler_changed, emu_matches_handler,
+        (unsigned long long)s->after_ucontext_hash,
+        (unsigned long long)after_emu_hash,
+        s->after_mxcsr, s->after_emu_mxcsr,
+        (void*)R_RIP, (void*)R_RSP);
+    if(handler_changed && !emu_matches_handler)
+        printf_log(LOG_INFO, "%04d|SEMANTIC_FPSTATE_MISMATCH source=%s before_handler=0x%llx after_handler=0x%llx after_emu=0x%llx handler_mxcsr=0x%x emu_mxcsr=0x%x\n",
+            GetTID(), source?source:"?",
+            (unsigned long long)s->before_ucontext_hash,
+            (unsigned long long)s->after_ucontext_hash,
+            (unsigned long long)after_emu_hash,
+            s->after_mxcsr, s->after_emu_mxcsr);
+}
+
+static int64_t wine_probe_counter_now_us(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC_COARSE, &ts);
+    return (int64_t)ts.tv_sec * 1000000LL + ts.tv_nsec / 1000;
+}
+
+static int64_t wine_exception_tx_now_us(void)
+{
+    return wine_probe_counter_now_us();
+}
+
 static int wine_continue_trace_regs_match(x64emu_t* emu)
 {
     wine_continue_trace_t* s = &wine_continue_trace_state;
@@ -144,6 +460,337 @@ static int wine_continue_trace_regs_match(x64emu_t* emu)
         && s->target_r15 == R_R15;
 }
 
+static int wine_exception_tx_regs_match(x64emu_t* emu, wine_exception_tx_t* tx)
+{
+    return tx->new_rip == R_RIP
+        && tx->new_rsp == R_RSP
+        && tx->new_eflags == emu->eflags.x64
+        && tx->rax == R_RAX
+        && tx->rbx == R_RBX
+        && tx->rcx == R_RCX
+        && tx->rdx == R_RDX
+        && tx->rsi == R_RSI
+        && tx->rdi == R_RDI
+        && tx->rbp == R_RBP
+        && tx->r8 == R_R8
+        && tx->r9 == R_R9
+        && tx->r10 == R_R10
+        && tx->r11 == R_R11
+        && tx->r12 == R_R12
+        && tx->r13 == R_R13
+        && tx->r14 == R_R14
+        && tx->r15 == R_R15;
+}
+
+static void wine_exception_tx_print(const char* tag, wine_exception_tx_t* tx, const char* extra)
+{
+    printf_log(LOG_INFO, "%04d|%s id=%d sig=%d errno=0x%x code=0x%x trapno=0x%x err=0x%x old_rip=%p fault=%p new_rip=%p old_rsp=%p new_rsp=%p old_eflags=0x%llx new_eflags=0x%llx source=%s changed=%d skip=%d dynarec=%d db=%p apply_rip=%p apply_rsp=%p apply_eflags=0x%llx first_seen=%d first_rip=%p first_rsp=%p first_eflags=0x%llx first_mode=%s rip_match=%d rsp_match=%d regs_match=%d rax=%p rbx=%p rcx=%p rdx=%p rsi=%p rdi=%p rbp=%p r8=%p r9=%p r10=%p r11=%p r12=%p r13=%p r14=%p r15=%p %s\n",
+        GetTID(), tag?tag:"EXCEPTION_TX", tx->id, tx->sig, tx->si_errno, tx->code,
+        tx->trapno, tx->err, (void*)tx->old_rip, (void*)tx->fault_addr,
+        (void*)tx->new_rip, (void*)tx->old_rsp, (void*)tx->new_rsp,
+        (unsigned long long)tx->old_eflags, (unsigned long long)tx->new_eflags,
+        tx->source?tx->source:"?", tx->changed, tx->skip, tx->dynarec, tx->db,
+        (void*)tx->apply_rip, (void*)tx->apply_rsp, (unsigned long long)tx->apply_eflags,
+        tx->first_seen, (void*)tx->first_rip, (void*)tx->first_rsp,
+        (unsigned long long)tx->first_eflags, tx->first_mode?tx->first_mode:"?",
+        tx->rip_match, tx->rsp_match, tx->regs_match,
+        (void*)tx->rax, (void*)tx->rbx, (void*)tx->rcx, (void*)tx->rdx,
+        (void*)tx->rsi, (void*)tx->rdi, (void*)tx->rbp,
+        (void*)tx->r8, (void*)tx->r9, (void*)tx->r10, (void*)tx->r11,
+        (void*)tx->r12, (void*)tx->r13, (void*)tx->r14, (void*)tx->r15,
+        extra?extra:"");
+}
+
+static wine_exception_tx_counter_t* wine_exception_tx_counter_get(wine_exception_tx_t* tx)
+{
+    int empty = -1;
+    int replace = 0;
+    for(int i = 0; i < WINE_EXCEPTION_TX_COUNTER_SLOTS; ++i) {
+        wine_exception_tx_counter_t* c = &wine_exception_tx_counters[i];
+        if(!c->count) {
+            if(empty < 0)
+                empty = i;
+            continue;
+        }
+        if(c->old_rip == tx->old_rip && c->new_rip == tx->new_rip &&
+           c->fault_addr == tx->fault_addr && c->sig == tx->sig &&
+           c->code == tx->code && c->err == tx->err)
+            return c;
+        if(c->count < wine_exception_tx_counters[replace].count)
+            replace = i;
+    }
+    int slot = (empty >= 0) ? empty : replace;
+    wine_exception_tx_counters[slot] = (wine_exception_tx_counter_t){
+        .old_rip = tx->old_rip,
+        .new_rip = tx->new_rip,
+        .fault_addr = tx->fault_addr,
+        .sig = tx->sig,
+        .code = tx->code,
+        .err = tx->err,
+    };
+    return &wine_exception_tx_counters[slot];
+}
+
+static void wine_exception_tx_summary(void)
+{
+    uint64_t printed_mask = 0;
+    printf_log(LOG_INFO, "%04d|EXCEPTION_TX_SUMMARY top=%d\n", GetTID(), WINE_EXCEPTION_TX_TOP);
+    for(int rank = 0; rank < WINE_EXCEPTION_TX_TOP; ++rank) {
+        int best = -1;
+        for(int i = 0; i < WINE_EXCEPTION_TX_COUNTER_SLOTS; ++i) {
+            if((printed_mask & (1ULL << i)) || !wine_exception_tx_counters[i].count)
+                continue;
+            if(best < 0 || wine_exception_tx_counters[i].count > wine_exception_tx_counters[best].count)
+                best = i;
+        }
+        if(best < 0)
+            break;
+        printed_mask |= (1ULL << best);
+        wine_exception_tx_counter_t* c = &wine_exception_tx_counters[best];
+        printf_log(LOG_INFO, "%04d|EXCEPTION_TX_TOP rank=%d count=%llu sig=%d code=0x%x err=0x%x old_rip=%p fault=%p new_rip=%p\n",
+            GetTID(), rank + 1, (unsigned long long)c->count, c->sig, c->code,
+            c->err, (void*)c->old_rip, (void*)c->fault_addr, (void*)c->new_rip);
+    }
+}
+
+static void wine_exception_tx_maybe_summary(void)
+{
+    int64_t now = wine_exception_tx_now_us();
+    if(!wine_exception_tx_last_summary) {
+        wine_exception_tx_last_summary = now;
+        return;
+    }
+    if(now - wine_exception_tx_last_summary < WINE_EXCEPTION_TX_INTERVAL_US)
+        return;
+    wine_exception_tx_summary();
+    wine_exception_tx_last_summary = now;
+}
+
+static void wine_exception_tx_record_fault(x64emu_t* emu, int sig, siginfo_t* info, x64_ucontext_t* ctx, uintptr_t fault_addr)
+{
+    if(!BOX64ENV(wine_exception_tx_trace) || !ctx || !emu)
+        return;
+    wine_exception_tx_t* tx = &wine_exception_tx_state;
+    memset(tx, 0, sizeof(*tx));
+    tx->active = 1;
+    tx->id = ++wine_exception_tx_next_id;
+    tx->sig = sig;
+    tx->si_errno = info ? info->si_errno : 0;
+    tx->code = info ? info->si_code : 0;
+    tx->trapno = ctx->uc_mcontext.gregs[X64_TRAPNO];
+    tx->err = ctx->uc_mcontext.gregs[X64_ERR];
+    tx->old_rip = ctx->uc_mcontext.gregs[X64_RIP];
+    tx->old_rsp = ctx->uc_mcontext.gregs[X64_RSP];
+    tx->old_eflags = ctx->uc_mcontext.gregs[X64_EFL];
+    tx->fault_addr = fault_addr;
+}
+
+static void wine_exception_tx_record_after_handler(x64emu_t* emu, x64_ucontext_t* old_ctx, x64_ucontext_t* new_ctx, int changed, int ret, int exits, int skip, int dynarec, void* db)
+{
+    if(!BOX64ENV(wine_exception_tx_trace) || !wine_exception_tx_state.active || !new_ctx || !emu)
+        return;
+    wine_exception_tx_t* tx = &wine_exception_tx_state;
+    tx->changed = changed ? 1 : 0;
+    tx->skip = skip;
+    tx->dynarec = dynarec;
+    tx->db = db;
+    tx->new_rip = new_ctx->uc_mcontext.gregs[X64_RIP];
+    tx->new_rsp = new_ctx->uc_mcontext.gregs[X64_RSP];
+    tx->new_eflags = new_ctx->uc_mcontext.gregs[X64_EFL];
+    tx->rax = new_ctx->uc_mcontext.gregs[X64_RAX];
+    tx->rbx = new_ctx->uc_mcontext.gregs[X64_RBX];
+    tx->rcx = new_ctx->uc_mcontext.gregs[X64_RCX];
+    tx->rdx = new_ctx->uc_mcontext.gregs[X64_RDX];
+    tx->rsi = new_ctx->uc_mcontext.gregs[X64_RSI];
+    tx->rdi = new_ctx->uc_mcontext.gregs[X64_RDI];
+    tx->rbp = new_ctx->uc_mcontext.gregs[X64_RBP];
+    tx->r8 = new_ctx->uc_mcontext.gregs[X64_R8];
+    tx->r9 = new_ctx->uc_mcontext.gregs[X64_R9];
+    tx->r10 = new_ctx->uc_mcontext.gregs[X64_R10];
+    tx->r11 = new_ctx->uc_mcontext.gregs[X64_R11];
+    tx->r12 = new_ctx->uc_mcontext.gregs[X64_R12];
+    tx->r13 = new_ctx->uc_mcontext.gregs[X64_R13];
+    tx->r14 = new_ctx->uc_mcontext.gregs[X64_R14];
+    tx->r15 = new_ctx->uc_mcontext.gregs[X64_R15];
+    if(!changed || !tx->new_rip) {
+        tx->active = 0;
+        return;
+    }
+    if(BOX64ENV(wine_exception_tx_trace)) {
+        printf_log(LOG_INFO, "%04d|EXCEPTION_TX_AFTER_HANDLER id=%d changed=1 sig=%d errno=0x%x code=0x%x trapno=0x%x err=0x%x old_rip=%p new_rip=%p old_rsp=%p new_rsp=%p old_eflags=0x%llx new_eflags=0x%llx ret=%d exits=%d skip=%d dynarec=%d db=%p fault=%p\n",
+            GetTID(), tx->id, tx->sig, tx->si_errno, tx->code,
+            tx->trapno, tx->err, (void*)tx->old_rip, (void*)tx->new_rip,
+            (void*)tx->old_rsp, (void*)tx->new_rsp,
+            (unsigned long long)tx->old_eflags, (unsigned long long)tx->new_eflags,
+            ret, exits, skip, dynarec, db, (void*)tx->fault_addr);
+    }
+    if(old_ctx && tx->new_rip == old_ctx->uc_mcontext.gregs[X64_RIP]) {
+        char extra[96];
+        snprintf(extra, sizeof(extra), "ret=%d exits=%d", ret, exits);
+        wine_exception_tx_print("EXCEPTION_TX_SAME_RIP", tx, extra);
+    }
+}
+
+static void wine_exception_tx_record_apply(x64emu_t* emu, const char* source)
+{
+    if(!BOX64ENV(wine_exception_tx_trace) || !wine_exception_tx_state.active || !emu)
+        return;
+    wine_exception_tx_t* tx = &wine_exception_tx_state;
+    tx->source = source;
+    tx->apply_rip = R_RIP;
+    tx->apply_rsp = R_RSP;
+    tx->apply_eflags = emu->eflags.x64;
+    if(BOX64ENV(wine_exception_tx_trace)) {
+        printf_log(LOG_INFO, "%04d|EXCEPTION_TX_APPLY source=%s id=%d target_rip=%p target_rsp=%p target_eflags=0x%llx apply_rip=%p apply_rsp=%p apply_eflags=0x%llx changed=%d dynarec=%d db=%p regs_match=%d fault=%p\n",
+            GetTID(), source?source:"?", tx->id,
+            (void*)tx->new_rip, (void*)tx->new_rsp, (unsigned long long)tx->new_eflags,
+            (void*)tx->apply_rip, (void*)tx->apply_rsp, (unsigned long long)tx->apply_eflags,
+            tx->changed, tx->dynarec, tx->db, wine_exception_tx_regs_match(emu, tx), (void*)tx->fault_addr);
+    }
+    if(tx->new_rip && (tx->apply_rip != tx->new_rip || tx->apply_rsp != tx->new_rsp || tx->apply_eflags != tx->new_eflags || !wine_exception_tx_regs_match(emu, tx))) {
+        tx->rip_match = (tx->apply_rip == tx->new_rip);
+        tx->rsp_match = (tx->apply_rsp == tx->new_rsp);
+        tx->regs_match = wine_exception_tx_regs_match(emu, tx);
+        wine_exception_tx_print("EXCEPTION_TX_MISMATCH stage=apply", tx, "");
+    }
+}
+
+static void wine_exception_tx_first_exec(x64emu_t* emu, const char* mode, void* db)
+{
+    if(!BOX64ENV(wine_exception_tx_trace) || !wine_exception_tx_state.active || !emu || wine_exception_tx_state.first_seen)
+        return;
+    wine_exception_tx_t* tx = &wine_exception_tx_state;
+    tx->first_seen = 1;
+    tx->first_mode = mode;
+    tx->db = tx->db ? tx->db : db;
+    tx->first_rip = R_RIP;
+    tx->first_rsp = R_RSP;
+    tx->first_eflags = emu->eflags.x64;
+    tx->rip_match = (tx->new_rip == R_RIP);
+    tx->rsp_match = (tx->new_rsp == R_RSP);
+    tx->regs_match = wine_exception_tx_regs_match(emu, tx);
+    if(!tx->changed || !tx->new_rip)
+        return;
+    if(!tx->rip_match || !tx->rsp_match || !tx->regs_match || !tx->first_rip)
+        wine_exception_tx_print("EXCEPTION_TX_MISMATCH stage=first_exec", tx, "");
+    wine_exception_tx_counter_t* c = wine_exception_tx_counter_get(tx);
+    ++c->count;
+    if(c->count == WINE_EXCEPTION_TX_REPEAT_FIRST ||
+       (c->count > WINE_EXCEPTION_TX_REPEAT_FIRST && (c->count % WINE_EXCEPTION_TX_REPEAT_STEP) == 0)) {
+        c->last_printed_bucket = c->count;
+        char extra[64];
+        snprintf(extra, sizeof(extra), "repeat_count=%llu", (unsigned long long)c->count);
+        wine_exception_tx_print("EXCEPTION_TX_REPEAT", tx, extra);
+    }
+    wine_exception_tx_maybe_summary();
+}
+
+static void wine_probe_counter_dump(void)
+{
+    uint64_t printed_mask = 0;
+    for(int rank = 0; rank < WINE_PROBE_COUNTER_TOP; ++rank) {
+        int best = -1;
+        for(int i = 0; i < WINE_PROBE_COUNTER_SLOTS; ++i) {
+            if((printed_mask & (1ULL << i)) || !wine_probe_counters[i].count)
+                continue;
+            if(best < 0 || wine_probe_counters[i].count > wine_probe_counters[best].count)
+                best = i;
+        }
+        if(best < 0)
+            break;
+        printed_mask |= (1ULL << best);
+        wine_probe_counter_t* c = &wine_probe_counters[best];
+        printf_log(LOG_INFO, "%04d|PROBE_COUNTER rank=%d count=%llu sig=%d code=0x%x err=0x%x old_rip=%p new_rip=%p fault=%p\n",
+            GetTID(), rank + 1, (unsigned long long)c->count, c->sig, c->code, c->err,
+            (void*)c->old_rip, (void*)c->new_rip, (void*)c->fault);
+    }
+}
+
+static void wine_probe_counter_maybe_dump(void)
+{
+    int64_t now = wine_probe_counter_now_us();
+    if(!wine_probe_counter_last_dump) {
+        wine_probe_counter_last_dump = now;
+        return;
+    }
+    if(now - wine_probe_counter_last_dump < WINE_PROBE_COUNTER_INTERVAL_US)
+        return;
+    wine_probe_counter_dump();
+    wine_probe_counter_last_dump = now;
+}
+
+static wine_probe_counter_t* wine_probe_counter_get(uintptr_t old_rip, uintptr_t new_rip, uintptr_t fault, int sig, int code, int err)
+{
+    int empty = -1;
+    int replace = 0;
+    for(int i = 0; i < WINE_PROBE_COUNTER_SLOTS; ++i) {
+        wine_probe_counter_t* c = &wine_probe_counters[i];
+        if(!c->count) {
+            if(empty < 0)
+                empty = i;
+            continue;
+        }
+        if(c->old_rip == old_rip && c->new_rip == new_rip && c->fault == fault &&
+           c->sig == sig && c->code == code && c->err == err)
+            return c;
+        if(c->count < wine_probe_counters[replace].count)
+            replace = i;
+    }
+    int slot = (empty >= 0) ? empty : replace;
+    wine_probe_counters[slot] = (wine_probe_counter_t){
+        .old_rip = old_rip,
+        .new_rip = new_rip,
+        .fault = fault,
+        .sig = sig,
+        .code = code,
+        .err = err,
+    };
+    return &wine_probe_counters[slot];
+}
+
+static void wine_probe_counter_record(x64emu_t* emu, int sig, siginfo_t* info, x64_ucontext_t* old_ctx, x64_ucontext_t* new_ctx, uintptr_t fault_addr)
+{
+    if(!BOX64ENV(wine_probe_counter) || !old_ctx || !new_ctx)
+        return;
+    int code = info ? info->si_code : 0;
+    int err = new_ctx->uc_mcontext.gregs[X64_ERR];
+    uintptr_t old_rip = old_ctx->uc_mcontext.gregs[X64_RIP];
+    uintptr_t new_rip = new_ctx->uc_mcontext.gregs[X64_RIP];
+    wine_probe_counter_t* c = wine_probe_counter_get(old_rip, new_rip, fault_addr, sig, code, err);
+    ++c->count;
+
+    int is_hot = (old_rip == WINE_PROBE_HOT_OLD_RIP) || (box64_guest_trap_opcode_start == WINE_PROBE_HOT_OPCODE);
+    if(is_hot && (++wine_probe_hot_snapshot_count == 1 || (wine_probe_hot_snapshot_count % WINE_PROBE_HOT_SAMPLE_EVERY) == 0)) {
+        ++c->snapshot_count;
+        int regs_match = wine_continue_trace_state.pending ? wine_continue_trace_regs_match(emu) : -1;
+        printf_log(LOG_INFO, "%04d|PROBE_HOT_SNAPSHOT count=%llu sig=%d code=0x%x err=0x%x old_rip=%p new_rip=%p fault=%p opcode_start=%p next_ip=%p old_rsp=%p new_rsp=%p old_eflags=0x%llx new_eflags=0x%llx continue_pending=%d first_seen=%d regs_match_now=%d rax=%p rbx=%p rcx=%p rdx=%p rsi=%p rdi=%p rbp=%p r8=%p r9=%p r10=%p r11=%p r12=%p r13=%p r14=%p r15=%p\n",
+            GetTID(), (unsigned long long)wine_probe_hot_snapshot_count, sig, code, err,
+            (void*)old_rip, (void*)new_rip, (void*)fault_addr,
+            (void*)box64_guest_trap_opcode_start, (void*)box64_guest_trap_next_ip,
+            (void*)old_ctx->uc_mcontext.gregs[X64_RSP],
+            (void*)new_ctx->uc_mcontext.gregs[X64_RSP],
+            (unsigned long long)old_ctx->uc_mcontext.gregs[X64_EFL],
+            (unsigned long long)new_ctx->uc_mcontext.gregs[X64_EFL],
+            wine_continue_trace_state.pending, wine_continue_trace_state.printed_first, regs_match,
+            (void*)new_ctx->uc_mcontext.gregs[X64_RAX],
+            (void*)new_ctx->uc_mcontext.gregs[X64_RBX],
+            (void*)new_ctx->uc_mcontext.gregs[X64_RCX],
+            (void*)new_ctx->uc_mcontext.gregs[X64_RDX],
+            (void*)new_ctx->uc_mcontext.gregs[X64_RSI],
+            (void*)new_ctx->uc_mcontext.gregs[X64_RDI],
+            (void*)new_ctx->uc_mcontext.gregs[X64_RBP],
+            (void*)new_ctx->uc_mcontext.gregs[X64_R8],
+            (void*)new_ctx->uc_mcontext.gregs[X64_R9],
+            (void*)new_ctx->uc_mcontext.gregs[X64_R10],
+            (void*)new_ctx->uc_mcontext.gregs[X64_R11],
+            (void*)new_ctx->uc_mcontext.gregs[X64_R12],
+            (void*)new_ctx->uc_mcontext.gregs[X64_R13],
+            (void*)new_ctx->uc_mcontext.gregs[X64_R14],
+            (void*)new_ctx->uc_mcontext.gregs[X64_R15]);
+    }
+    wine_probe_counter_maybe_dump();
+}
+
 static void wine_continue_trace_exception(x64emu_t* emu, int sig, siginfo_t* info, uintptr_t old_rip, uintptr_t fault_addr, const char* stage)
 {
     if(!BOX64ENV(wine_continue_trace) || !wine_continue_trace_state.pending)
@@ -159,7 +806,7 @@ static void wine_continue_trace_exception(x64emu_t* emu, int sig, siginfo_t* inf
 
 static void wine_continue_trace_mark_apply(x64emu_t* emu, x64_ucontext_t* ctx, int sig, siginfo_t* info, int skip, int dynarec, void* db, const char* source)
 {
-    if(!BOX64ENV(wine_continue_trace) || !ctx || !emu)
+    if((!BOX64ENV(wine_continue_trace) && !BOX64ENV(wine_probe_counter)) || !ctx || !emu)
         return;
     wine_continue_trace_t* s = &wine_continue_trace_state;
     memset(s, 0, sizeof(*s));
@@ -192,21 +839,24 @@ static void wine_continue_trace_mark_apply(x64emu_t* emu, x64_ucontext_t* ctx, i
     s->target_r15 = ctx->uc_mcontext.gregs[X64_R15];
     s->target_cs = ctx->uc_mcontext.gregs[X64_CSGSFS] & 0xffff;
     s->target_ss = (ctx->uc_mcontext.gregs[X64_CSGSFS] >> 48) & 0xffff;
-    printf_log(LOG_INFO, "%04d|CONTINUE_APPLY source=%s sig=%d errno=0x%x code=0x%x trapno=0x%x err=0x%x target_rip=%p target_rsp=%p target_eflags=0x%llx emu_rip_after=%p emu_rsp_after=%p emu_eflags_after=0x%llx regs_match=%d cs=0x%x ss=0x%x mxcsr=0x%x skip=%d dynarec=%d db=%p rax=%p rbx=%p rcx=%p rdx=%p rsi=%p rdi=%p rbp=%p r8=%p r9=%p r10=%p r11=%p r12=%p r13=%p r14=%p r15=%p\n",
-        GetTID(), source?source:"?", sig, info?info->si_errno:0, s->code, s->trapno, s->err,
-        (void*)s->target_rip, (void*)s->target_rsp, (unsigned long long)s->target_eflags,
-        (void*)R_RIP, (void*)R_RSP, (unsigned long long)emu->eflags.x64,
-        wine_continue_trace_regs_match(emu), s->target_cs, s->target_ss, emu->mxcsr.x32,
-        skip, dynarec, db,
-        (void*)s->target_rax, (void*)s->target_rbx, (void*)s->target_rcx, (void*)s->target_rdx,
-        (void*)s->target_rsi, (void*)s->target_rdi, (void*)s->target_rbp,
-        (void*)s->target_r8, (void*)s->target_r9, (void*)s->target_r10, (void*)s->target_r11,
-        (void*)s->target_r12, (void*)s->target_r13, (void*)s->target_r14, (void*)s->target_r15);
+    if(BOX64ENV(wine_continue_trace)) {
+        printf_log(LOG_INFO, "%04d|CONTINUE_APPLY source=%s sig=%d errno=0x%x code=0x%x trapno=0x%x err=0x%x target_rip=%p target_rsp=%p target_eflags=0x%llx emu_rip_after=%p emu_rsp_after=%p emu_eflags_after=0x%llx regs_match=%d cs=0x%x ss=0x%x mxcsr=0x%x skip=%d dynarec=%d db=%p rax=%p rbx=%p rcx=%p rdx=%p rsi=%p rdi=%p rbp=%p r8=%p r9=%p r10=%p r11=%p r12=%p r13=%p r14=%p r15=%p\n",
+            GetTID(), source?source:"?", sig, info?info->si_errno:0, s->code, s->trapno, s->err,
+            (void*)s->target_rip, (void*)s->target_rsp, (unsigned long long)s->target_eflags,
+            (void*)R_RIP, (void*)R_RSP, (unsigned long long)emu->eflags.x64,
+            wine_continue_trace_regs_match(emu), s->target_cs, s->target_ss, emu->mxcsr.x32,
+            skip, dynarec, db,
+            (void*)s->target_rax, (void*)s->target_rbx, (void*)s->target_rcx, (void*)s->target_rdx,
+            (void*)s->target_rsi, (void*)s->target_rdi, (void*)s->target_rbp,
+            (void*)s->target_r8, (void*)s->target_r9, (void*)s->target_r10, (void*)s->target_r11,
+            (void*)s->target_r12, (void*)s->target_r13, (void*)s->target_r14, (void*)s->target_r15);
+    }
 }
 
 void wine_continue_trace_first_exec(x64emu_t* emu, const char* mode, void* db)
 {
-    if(!BOX64ENV(wine_continue_trace) || !emu || !wine_continue_trace_state.pending || wine_continue_trace_state.printed_first)
+    wine_exception_tx_first_exec(emu, mode, db);
+    if((!BOX64ENV(wine_continue_trace) && !BOX64ENV(wine_probe_counter)) || !emu || !wine_continue_trace_state.pending || wine_continue_trace_state.printed_first)
         return;
     wine_continue_trace_t* s = &wine_continue_trace_state;
     s->printed_first = 1;
@@ -217,15 +867,18 @@ void wine_continue_trace_first_exec(x64emu_t* emu, const char* mode, void* db)
     int rip_match = (s->target_rip == R_RIP);
     int rsp_match = (s->target_rsp == R_RSP);
     int regs_match = wine_continue_trace_regs_match(emu);
-    printf_log(LOG_INFO, "%04d|CONTINUE_FIRST_EXEC source=%s expected_rip=%p actual_rip=%p expected_rsp=%p actual_rsp=%p expected_eflags=0x%llx actual_eflags=0x%llx mode=%s db=%p rip_match=%d rsp_match=%d regs_match=%d mxcsr=0x%x rax=%p rbx=%p rcx=%p rdx=%p rsi=%p rdi=%p rbp=%p r8=%p r9=%p r10=%p r11=%p r12=%p r13=%p r14=%p r15=%p\n",
-        GetTID(), s->source?s->source:"?", (void*)s->target_rip, (void*)R_RIP,
-        (void*)s->target_rsp, (void*)R_RSP,
-        (unsigned long long)s->target_eflags, (unsigned long long)emu->eflags.x64,
-        mode?mode:"?", db, rip_match, rsp_match, regs_match, emu->mxcsr.x32,
-        (void*)R_RAX, (void*)R_RBX, (void*)R_RCX, (void*)R_RDX,
-        (void*)R_RSI, (void*)R_RDI, (void*)R_RBP,
-        (void*)R_R8, (void*)R_R9, (void*)R_R10, (void*)R_R11,
-        (void*)R_R12, (void*)R_R13, (void*)R_R14, (void*)R_R15);
+    if(BOX64ENV(wine_continue_trace) || !rip_match || !rsp_match || !regs_match) {
+        printf_log(LOG_INFO, "%04d|%s source=%s expected_rip=%p actual_rip=%p expected_rsp=%p actual_rsp=%p expected_eflags=0x%llx actual_eflags=0x%llx mode=%s db=%p rip_match=%d rsp_match=%d regs_match=%d mxcsr=0x%x rax=%p rbx=%p rcx=%p rdx=%p rsi=%p rdi=%p rbp=%p r8=%p r9=%p r10=%p r11=%p r12=%p r13=%p r14=%p r15=%p\n",
+            GetTID(), BOX64ENV(wine_continue_trace) ? "CONTINUE_FIRST_EXEC" : "PROBE_CONTINUE_MISMATCH",
+            s->source?s->source:"?", (void*)s->target_rip, (void*)R_RIP,
+            (void*)s->target_rsp, (void*)R_RSP,
+            (unsigned long long)s->target_eflags, (unsigned long long)emu->eflags.x64,
+            mode?mode:"?", db, rip_match, rsp_match, regs_match, emu->mxcsr.x32,
+            (void*)R_RAX, (void*)R_RBX, (void*)R_RCX, (void*)R_RDX,
+            (void*)R_RSI, (void*)R_RDI, (void*)R_RBP,
+            (void*)R_R8, (void*)R_R9, (void*)R_R10, (void*)R_R11,
+            (void*)R_R12, (void*)R_R13, (void*)R_R14, (void*)R_R15);
+    }
 }
 
 void wine_continue_trace_syscall(x64emu_t* emu, uint32_t nr, uintptr_t ret_addr)
@@ -765,6 +1418,7 @@ uint64_t RunFunctionHandler(x64emu_t* emu, int* exit, int dynarec, x64_ucontext_
     va_end (va);
 
     printf_log(LOG_DEBUG, "%04d|signal #%d function handler %p called, RSP=%p\n", GetTID(), R_EDI, (void*)fnc, (void*)R_RSP);
+    null_rip_trace_record(emu, "RunFunctionHandler-enter", R_RIP, R_RIP, R_RSP, 0, R_EDI, 0, 0, NULL, (void*)fnc);
 
     int oldquitonlongjmp = emu->flags.quitonlongjmp;
     emu->flags.quitonlongjmp = 2;
@@ -775,6 +1429,7 @@ uint64_t RunFunctionHandler(x64emu_t* emu, int* exit, int dynarec, x64_ucontext_
         DynaCall(emu, fnc, 0);
     else
         EmuCall(emu, fnc);
+    null_rip_trace_record(emu, "RunFunctionHandler-after-call", R_RIP, R_RIP, R_RSP, 0, R_EDI, 0, 0, NULL, (void*)fnc);
 
     if(nargs>6 && !emu->flags.longjmp)
         R_RSP+=((nargs-6+align)*sizeof(void*));
@@ -812,6 +1467,7 @@ uint64_t RunFunctionHandler(x64emu_t* emu, int* exit, int dynarec, x64_ucontext_
             sigcontext->uc_mcontext.gregs[X64_RSP] = R_RSP;
             sigcontext->uc_mcontext.gregs[X64_RBX] = R_RBX;
             sigcontext->uc_mcontext.gregs[X64_RIP] = R_RIP;
+            null_rip_trace_record(emu, "RunFunctionHandler-longjmp-sigcontext", R_RIP, R_RIP, R_RSP, 0, R_EDI, 0, 0, NULL, (void*)fnc);
             // flags
             sigcontext->uc_mcontext.gregs[X64_EFL] = emu->eflags.x64;
             // get segments
@@ -1047,13 +1703,24 @@ int my_sigactionhandler_oldcode_64(x64emu_t* emu, int32_t sig, int simple, sigin
             (void*)sigcontext->uc_mcontext.gregs[X64_RIP],
             (void*)sigcontext->uc_mcontext.gregs[X64_RSP], info?info->si_addr:NULL);
     }
-    uintptr_t guest_interrupt_ip = (info && info->si_errno==0xdead)?box64_guest_interrupt_ip:0;
+    uintptr_t guest_interrupt_ip = (info && info->si_errno==0xdead && info->si_code!=0x2d)?box64_guest_interrupt_ip:0;
     box64_guest_interrupt_ip = 0;
     if(guest_interrupt_ip) {
         sigcontext->uc_mcontext.gregs[X64_RIP] = guest_interrupt_ip;
         if(BOX64ENV(wine_exception_trace))
             printf_log(LOG_INFO, "%04d|WINE_INT context int=0x%x rip=%p current_rip=%p\n",
                 GetTID(), info->si_code, (void*)guest_interrupt_ip, (void*)R_RIP);
+    } else if(info && info->si_errno==0xdead && info->si_code==0x2d && BOX64ENV(wine_exception_trace)) {
+        printf_log(LOG_INFO, "%04d|WINE_INT keep-adjusted-context int=0x2d rip=%p current_rip=%p\n",
+            GetTID(), (void*)sigcontext->uc_mcontext.gregs[X64_RIP], (void*)R_RIP);
+    }
+    if(sig==X64_SIGTRAP && box64_guest_trap_context_ip) {
+        sigcontext->uc_mcontext.gregs[X64_RIP] = box64_guest_trap_context_ip;
+        if(BOX64ENV(wine_trap_rip_trace))
+            printf_log(LOG_INFO, "%04d|TRAP_RIP_CONTEXT stage=override_context trap_source=%s opcode_start=%p next_ip=%p context_ip=%p\n",
+                GetTID(), box64_guest_trap_source?box64_guest_trap_source:"host-or-unknown",
+                (void*)box64_guest_trap_opcode_start, (void*)box64_guest_trap_next_ip,
+                (void*)box64_guest_trap_context_ip);
     }
     trace_guest_fault_ip(emu, "oldcode_after_mctx", sig, info, pc, sigcontext->uc_mcontext.gregs[X64_RIP], cur_db);
     CLEAR_FLAG(F_TF);   // now clear TF flags inside the signal handler
@@ -1063,6 +1730,7 @@ int my_sigactionhandler_oldcode_64(x64emu_t* emu, int32_t sig, int simple, sigin
     memcpy(&sigcontext->xstate, xstate, sizeof(sigcontext->xstate));
     ((struct x64_fpstate*)xstate)->res[12] = 0x46505853;   // magic number to signal an XSTATE type of fpregs
     ((struct x64_fpstate*)xstate)->res[13] = 0; // offset to xstate after this?
+    wine_semantic_trace_fp_before(emu, sigcontext, sig, info);
     // get signal mask
 
     if(new_ss) {
@@ -1117,11 +1785,10 @@ int my_sigactionhandler_oldcode_64(x64emu_t* emu, int32_t sig, int simple, sigin
                 info2->si_errno = 0;
                 info2->si_addr = NULL;
             } else if (info->si_errno==0xecec) {
-                // no excute bit on segment
-                sigcontext->uc_mcontext.gregs[X64_ERR] = 0x14|((sysmapped && !(real_prot&PROT_READ))?0:1);
-                sigcontext->uc_mcontext.gregs[X64_TRAPNO] = 14;
-                if(!mmapped) info2->si_code = 1;
-                info2->si_errno = 0;
+                /* Synthetic execute/protection fault from CheckExec(). Present it to Wine as an
+                 * x86 execute page fault instead of a generic Linux SIGSEGV. */
+                synth_exec_pagefault_64(sigcontext, info2, info, sigcontext->uc_mcontext.gregs[X64_RIP],
+                    mmapped, sysmapped, real_prot);
             } else if (info->si_errno==0xb09d) {
                 // bound exception
                 sigcontext->uc_mcontext.gregs[X64_ERR] = 0;
@@ -1160,6 +1827,8 @@ int my_sigactionhandler_oldcode_64(x64emu_t* emu, int32_t sig, int simple, sigin
                 sigcontext->uc_mcontext.gregs[X64_ERR] = 0;
             } else if (int_n==0x29 || int_n==0x2c || int_n==0x2d) {
                 sigcontext->uc_mcontext.gregs[X64_ERR] = 0x02|(int_n<<3);
+                if(int_n==0x2d)
+                    sigcontext->uc_mcontext.gregs[X64_RIP] += 3;
             } else {
                 sigcontext->uc_mcontext.gregs[X64_ERR] = 0x0a|(int_n<<3);
                 sigcontext->uc_mcontext.gregs[X64_TRAPNO] = 13;
@@ -1192,12 +1861,23 @@ int my_sigactionhandler_oldcode_64(x64emu_t* emu, int32_t sig, int simple, sigin
     } else {
         skip = 3;   // other signal can resume in dynarec
     }
+    if(sig==X64_SIGTRAP && BOX64ENV(wine_trap_rip_trace)) {
+        printf_log(LOG_INFO, "%04d|TRAP_RIP_CONTEXT stage=before_wine trap_source=%s opcode_start=%p next_ip=%p sigcontext_rip_before_wine=%p info_code=0x%x trapno=0x%llx err=0x%llx si_addr=%p pc=%p db=%p\n",
+            GetTID(), box64_guest_trap_source?box64_guest_trap_source:"host-or-unknown",
+            (void*)box64_guest_trap_opcode_start, (void*)box64_guest_trap_next_ip,
+            (void*)sigcontext->uc_mcontext.gregs[X64_RIP], info?info->si_code:0,
+            (unsigned long long)sigcontext->uc_mcontext.gregs[X64_TRAPNO],
+            (unsigned long long)sigcontext->uc_mcontext.gregs[X64_ERR],
+            info2?info2->si_addr:NULL, pc, cur_db);
+    }
     //TODO: SIGABRT generate what?
     printf_log((sig==10)?LOG_DEBUG:log_minimum, "Signal %d: si_addr=%p, TRAPNO=%d, ERR=%d, RIP=%p, prot=%x, mmapped:%d\n", sig, (void*)info2->si_addr, sigcontext->uc_mcontext.gregs[X64_TRAPNO], sigcontext->uc_mcontext.gregs[X64_ERR],sigcontext->uc_mcontext.gregs[X64_RIP], prot, mmapped);
     if(BOX64ENV(wine_ntdll_probe_trace)) {
         ntdll_probe_trace_addr("before_handler_rip", sigcontext->uc_mcontext.gregs[X64_RIP]);
         ntdll_probe_trace_addr("before_handler_fault", (uintptr_t)info2->si_addr);
     }
+    wine_semantic_trace_eflags("before_handler", NULL, sigcontext, emu, sig, info2);
+    wine_exception_tx_record_fault(emu, sig, info2, sigcontext, (uintptr_t)info2->si_addr);
     wine_continue_trace_exception(emu, sig, info2, sigcontext->uc_mcontext.gregs[X64_RIP], (uintptr_t)info2->si_addr, "before_handler");
     wow_tmpmap_trace_signal(emu, sig, info2, pc, sigcontext->uc_mcontext.gregs[X64_RIP], frame, prot, cur_db, "before_handler");
     #ifdef DYNAREC
@@ -1245,6 +1925,19 @@ int my_sigactionhandler_oldcode_64(x64emu_t* emu, int32_t sig, int simple, sigin
     #undef GO
 
     int context_changed = memcmp(sigcontext, &sigcontext_copy, sizeof(x64_ucontext_t));
+    wine_semantic_trace_eflags("after_handler", &sigcontext_copy, sigcontext, emu, sig, info2);
+    wine_semantic_trace_fp_after_handler(emu, &sigcontext_copy, sigcontext, context_changed, sig, info2);
+    wine_exception_tx_record_after_handler(emu, &sigcontext_copy, sigcontext, context_changed, ret, exits, skip, dynarec, db);
+    if(sig==X64_SIGTRAP && BOX64ENV(wine_trap_rip_trace)) {
+        printf_log(LOG_INFO, "%04d|TRAP_RIP_CONTEXT stage=after_wine trap_source=%s opcode_start=%p next_ip=%p wine_old_rip=%p wine_new_rip=%p wine_old_rsp=%p wine_new_rsp=%p changed=%d ret=%d exits=%d skip=%d dynarec=%d db=%p\n",
+            GetTID(), box64_guest_trap_source?box64_guest_trap_source:"host-or-unknown",
+            (void*)box64_guest_trap_opcode_start, (void*)box64_guest_trap_next_ip,
+            (void*)sigcontext_copy.uc_mcontext.gregs[X64_RIP],
+            (void*)sigcontext->uc_mcontext.gregs[X64_RIP],
+            (void*)sigcontext_copy.uc_mcontext.gregs[X64_RSP],
+            (void*)sigcontext->uc_mcontext.gregs[X64_RSP],
+            context_changed?1:0, ret, exits, skip, dynarec, db);
+    }
     if((info->si_errno==0xdead) && BOX64ENV(wine_exception_trace)) {
         uint8_t int_n = info->si_code;
         printf_log(LOG_INFO, "%04d|WINE_INT after_handler int=0x%x changed=%d ret=%d exits=%d old_rip=%p new_rip=%p old_rsp=%p new_rsp=%p old_eflags=0x%lx new_eflags=0x%lx skip=%d dynarec=%d db=%p jmpbuf=%p\n",
@@ -1260,6 +1953,17 @@ int my_sigactionhandler_oldcode_64(x64emu_t* emu, int32_t sig, int simple, sigin
 
     if(context_changed) {
         uintptr_t fault_addr = info2 ? (uintptr_t)info2->si_addr : 0;
+        int signal_err = sigcontext->uc_mcontext.gregs[X64_ERR];
+        int signal_code = info ? info->si_code : 0;
+        null_rip_trace_set_signal_context(sigcontext_copy.uc_mcontext.gregs[X64_RIP],
+            sigcontext->uc_mcontext.gregs[X64_RIP], fault_addr, sig, signal_err,
+            signal_code, cur_db, pc);
+        null_rip_trace_record(emu, "signal-handler-changed",
+            sigcontext_copy.uc_mcontext.gregs[X64_RIP],
+            sigcontext->uc_mcontext.gregs[X64_RIP],
+            sigcontext->uc_mcontext.gregs[X64_RSP],
+            fault_addr, sig, signal_err, signal_code, cur_db, pc);
+        wine_probe_counter_record(emu, sig, info, &sigcontext_copy, sigcontext, fault_addr);
         if(BOX64ENV(wine_ntdll_probe_trace)) {
             printf_log(LOG_INFO, "%04d|NTDLL_PROBE_CONTEXT changed=1 sig=%d errno=0x%x code=0x%x trapno=0x%llx err=0x%llx old_rip=%p new_rip=%p old_rsp=%p new_rsp=%p old_eflags=0x%llx new_eflags=0x%llx ret=%d exits=%d skip=%d dynarec=%d db=%p jmpbuf=%p fault=%p pc=%p\n",
                 GetTID(), sig, info?info->si_errno:0, info?info->si_code:0,
@@ -1293,10 +1997,21 @@ int my_sigactionhandler_oldcode_64(x64emu_t* emu, int32_t sig, int simple, sigin
         }
         wow_tmpmap_trace_signal(emu, sig, info2, pc, sigcontext->uc_mcontext.gregs[X64_RIP], sigcontext->uc_mcontext.gregs[X64_RSP], prot, cur_db, "after_handler_changed");
         #if defined(DYNAREC)
-        if(db) {
+        if(db && !(box64_wine && emu->jmpbuf)) {
             // if signal was inside a dynablock, just mirror all the new regs in the right place to simple run native_next
+            null_rip_trace_record(emu, "signal-db-before-mctx", R_RIP,
+                sigcontext->uc_mcontext.gregs[X64_RIP],
+                sigcontext->uc_mcontext.gregs[X64_RSP],
+                fault_addr, sig, signal_err, signal_code, db, pc);
+            wine_sanitize_restore_eflags(sigcontext, "signal-db");
             mctx2emu(emu, &sigcontext->uc_mcontext);
+            wine_semantic_trace_eflags("after_mctx2emu_signal_db", &sigcontext_copy, sigcontext, emu, sig, info2);
+            wine_semantic_trace_fp_after_apply(emu, "signal-db");
+            wine_exception_tx_record_apply(emu, "signal-db");
             wine_continue_trace_mark_apply(emu, sigcontext, sig, info, skip, dynarec, db, "signal-db");
+            null_rip_trace_record(emu, "signal-db-after-mctx",
+                sigcontext_copy.uc_mcontext.gregs[X64_RIP], R_RIP, R_RSP,
+                fault_addr, sig, signal_err, signal_code, db, pc);
             copyEmu2USignalCTXreg(p, emu, native_next);
             printf_log((sig==10)?LOG_DEBUG:log_minimum, "Context has been changed in Sigactionhanlder, jumping to native_next from DynaBlock at %p, RSP=%p\n", (void*)R_RIP, (void*)R_RSP);
             return 1;
@@ -1305,8 +2020,19 @@ int my_sigactionhandler_oldcode_64(x64emu_t* emu, int32_t sig, int simple, sigin
         if(emu->jmpbuf) {
             if((skip==1) && (emu->ip.q[0]!=sigcontext->uc_mcontext.gregs[X64_RIP]))
                 skip = 3;   // if it jumps elsewhere, it can resume with dynarec...
+            null_rip_trace_record(emu, "signal-jmpbuf-before-mctx", R_RIP,
+                sigcontext->uc_mcontext.gregs[X64_RIP],
+                sigcontext->uc_mcontext.gregs[X64_RSP],
+                fault_addr, sig, signal_err, signal_code, cur_db, pc);
+            wine_sanitize_restore_eflags(sigcontext, "signal-jmpbuf");
             mctx2emu(emu, &sigcontext->uc_mcontext);
+            wine_semantic_trace_eflags("after_mctx2emu_signal_jmpbuf", &sigcontext_copy, sigcontext, emu, sig, info2);
+            wine_semantic_trace_fp_after_apply(emu, "signal-jmpbuf");
+            wine_exception_tx_record_apply(emu, "signal-jmpbuf");
             wine_continue_trace_mark_apply(emu, sigcontext, sig, info, skip, dynarec, cur_db, "signal-jmpbuf");
+            null_rip_trace_record(emu, "signal-jmpbuf-after-mctx",
+                sigcontext_copy.uc_mcontext.gregs[X64_RIP], R_RIP, R_RSP,
+                fault_addr, sig, signal_err, signal_code, cur_db, pc);
             if(BOX64ENV(wine_ntdll_probe_trace)) {
                 printf_log(LOG_INFO, "%04d|NTDLL_PROBE_RESUME mode=siglongjmp skip=%d rip=%p rsp=%p eflags=0x%lx fault=%p db=%p\n",
                     GetTID(), skip, (void*)R_RIP, (void*)R_RSP, emu->eflags.x64, (void*)fault_addr, cur_db);

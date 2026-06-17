@@ -15,6 +15,7 @@ typedef enum arm64_consts_s {
     const_native_priv,
     const_native_gpf,
     const_native_int3,
+    const_native_int3_at,
     const_native_int,
     const_native_wineint_at,
     const_native_div0,
